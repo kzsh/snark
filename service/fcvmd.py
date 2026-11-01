@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+"""fcvmd - tiny HTTP(S) API that provisions Firecracker Debian microVMs with per-VM SSH credentials.
+
+All VM work is done by the shell scripts in ../scripts; this daemon handles auth, the
+job/state machine, slot (IP/port) allocation, long-polling, TTL reaping and persistence.
+
+API (all /v1 routes need `Authorization: Bearer <token>`):
+  GET    /healthz
+  GET    /v1/images
+  GET    /v1/vms
+  POST   /v1/vms[?wait=SECONDS]          {"image","vcpus","mem_mib","disk_gib","ttl_seconds","name"}
+  GET    /v1/vms/{id}[?wait=SECONDS]     long-polls until the VM leaves a transitional state
+  GET    /v1/vms/{id}/credentials[?wait=SECONDS]
+  GET    /v1/vms/{id}/console            last 64 KiB of serial console + provisioning log
+  POST   /v1/vms/{id}/start | /stop
+  DELETE /v1/vms/{id}
+"""
+import hmac
+import json
+import os
+import re
+import secrets
+import signal
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+TRANSITIONAL = {"queued", "provisioning", "starting", "stopping", "deleting"}
+MAX_WAIT = 600
+ID_RE = re.compile(r"^vm-[0-9a-f]{10}$")
+IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]{0,64}$")
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%dT%H:%M:%S ") + msg, flush=True)
+
+
+def load_conf(path):
+    conf = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            v = re.sub(r"\s+#.*$", "", v).strip().strip('"').strip("'")
+            conf[k.strip()] = v
+    return conf
+
+
+class Config:
+    def __init__(self, path):
+        c = load_conf(path)
+        self.path = path
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.home = c.get("MICROVM_HOME", here)
+        self.scripts = os.path.join(self.home, "scripts")
+        self.state_dir = c.get("STATE_DIR", "/var/lib/microvm")
+        self.vms_dir = os.path.join(self.state_dir, "vms")
+        self.images_dir = os.path.join(self.state_dir, "images")
+        self.listen = c.get("API_LISTEN", "0.0.0.0")
+        self.port = int(c.get("API_PORT", "8443"))
+        self.token_file = c.get("TOKEN_FILE", "/etc/microvm/api-token")
+        self.tls_cert = c.get("TLS_CERT", "")
+        self.tls_key = c.get("TLS_KEY", "")
+        self.external_host = c.get("EXTERNAL_HOST", "127.0.0.1")
+        self.subnet_prefix = c.get("SUBNET_PREFIX", "172.30.0")
+        self.slot_count = int(c.get("SLOT_COUNT", "64"))
+        self.slot_ip_offset = int(c.get("SLOT_IP_OFFSET", "10"))
+        self.ssh_port_base = int(c.get("SSH_PORT_BASE", "22000"))
+        self.default_image = c.get("DEFAULT_IMAGE", "debian-13")
+        self.guest_user = c.get("GUEST_USER", "debian")
+        g = lambda k, d: int(c.get(k, d))
+        self.defaults = dict(vcpus=g("DEFAULT_VCPUS", 2), mem_mib=g("DEFAULT_MEM_MIB", 2048),
+                             disk_gib=g("DEFAULT_DISK_GIB", 10), ttl_seconds=g("DEFAULT_TTL_SECONDS", 0))
+        self.limits = dict(vcpus=g("MAX_VCPUS", 8), mem_mib=g("MAX_MEM_MIB", 16384),
+                           disk_gib=g("MAX_DISK_GIB", 100), ttl_seconds=g("MAX_TTL_SECONDS", 0))
+        self.max_total_mem = g("MAX_TOTAL_MEM_MIB", 0)
+        self.max_parallel = g("MAX_PARALLEL_CREATES", 4)
+        self.autostart = c.get("AUTOSTART", "1") == "1"
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+class Manager:
+    PERSIST = ("id", "name", "status", "desired", "image", "vcpus", "mem_mib", "disk_gib", "user",
+               "slot", "created_at", "ready_at", "expires_at", "error", "boot_seconds")
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.lock = threading.RLock()
+        self.cond = threading.Condition(self.lock)
+        self.vms = {}
+        self.procs = {}  # vm id -> running script Popen
+        self.pool = ThreadPoolExecutor(max_workers=max(2, cfg.max_parallel))
+        os.makedirs(cfg.vms_dir, exist_ok=True)
+
+    # ---------- persistence ----------
+    def vm_dir(self, vid):
+        return os.path.join(self.cfg.vms_dir, vid)
+
+    def save(self, vm):
+        d = self.vm_dir(vm["id"])
+        if not os.path.isdir(d):
+            return
+        tmp = os.path.join(d, ".state.json.tmp")
+        with open(tmp, "w") as f:
+            json.dump({k: vm.get(k) for k in self.PERSIST}, f, indent=1)
+        os.replace(tmp, os.path.join(d, "state.json"))
+
+    def update(self, vm, **kw):
+        with self.cond:
+            vm.update(kw)
+            self.save(vm)
+            self.cond.notify_all()
+
+    def load(self):
+        for vid in sorted(os.listdir(self.cfg.vms_dir)):
+            p = os.path.join(self.vm_dir(vid), "state.json")
+            if not ID_RE.match(vid) or not os.path.exists(p):
+                continue
+            try:
+                with open(p) as f:
+                    vm = json.load(f)
+            except Exception as e:
+                log(f"skipping {vid}: {e}")
+                continue
+            self.vms[vid] = vm
+        for vm in list(self.vms.values()):
+            alive = self.pid_alive(vm["id"])
+            st = vm["status"]
+            if st == "deleting":
+                self.submit(self._delete, vm)
+            elif st in ("queued", "provisioning"):
+                self.kill_fc(vm["id"])
+                self.update(vm, status="failed", error="interrupted by daemon restart")
+            elif alive:
+                self.update(vm, status="running")
+            elif vm.get("desired") == "running" and self.cfg.autostart and st in ("running", "starting"):
+                self.update(vm, status="starting")
+                self.submit(self._run_op, vm, "vm-start.sh", "running")
+            elif st in ("running", "starting", "stopping"):
+                self.update(vm, status="stopped")
+        log(f"loaded {len(self.vms)} vm(s)")
+
+    # ---------- helpers ----------
+    def pid_alive(self, vid):
+        try:
+            with open(os.path.join(self.vm_dir(vid), "firecracker.pid")) as f:
+                pid = int(f.read().strip())
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                return b"firecracker" in f.read()
+        except Exception:
+            return False
+
+    def kill_fc(self, vid):
+        try:
+            with open(os.path.join(self.vm_dir(vid), "firecracker.pid")) as f:
+                pid = int(f.read().strip())
+            if self.pid_alive(vid):
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+    def submit(self, fn, *a):
+        def wrapped():
+            try:
+                fn(*a)
+            except Exception:
+                log("worker error: " + traceback.format_exc())
+        self.pool.submit(wrapped)
+
+    def run_script(self, vm, script):
+        d = self.vm_dir(vm["id"])
+        logpath = os.path.join(d, "provision.log")
+        env = dict(os.environ, MICROVM_CONF=self.cfg.path)
+        with open(logpath, "a") as lf:
+            lf.write(f"--- {time.strftime('%Y-%m-%dT%H:%M:%S')} {script}\n")
+            lf.flush()
+            p = subprocess.Popen([os.path.join(self.cfg.scripts, script), d], stdout=lf,
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                 start_new_session=True, env=env)
+            with self.lock:
+                self.procs[vm["id"]] = p
+            rc = p.wait()
+            with self.lock:
+                self.procs.pop(vm["id"], None)
+        if rc != 0:
+            err = "script failed"
+            try:
+                with open(logpath) as f:
+                    lines = [l.strip() for l in f.readlines() if l.strip()]
+                errs = [l for l in lines if l.startswith("ERROR:")]
+                err = (errs[-1] if errs else lines[-1])[:500]
+            except Exception:
+                pass
+            raise RuntimeError(f"{script} exit {rc}: {err}")
+
+    def public(self, vm):
+        out = {k: vm.get(k) for k in self.PERSIST}
+        if vm.get("slot") is not None:
+            out["ssh_host"] = self.cfg.external_host
+            out["ssh_port"] = self.cfg.ssh_port_base + vm["slot"]
+            out["guest_ip"] = f"{self.cfg.subnet_prefix}.{self.cfg.slot_ip_offset + vm['slot']}"
+        out["credentials_ready"] = vm["status"] == "running"
+        return out
+
+    def get(self, vid):
+        with self.lock:
+            vm = self.vms.get(vid)
+        if not vm:
+            raise ApiError(404, "no such vm")
+        return vm
+
+    def wait_for(self, vid, timeout, pred):
+        deadline = time.monotonic() + min(max(timeout, 0), MAX_WAIT)
+        with self.cond:
+            while True:
+                vm = self.vms.get(vid)
+                if vm is None or pred(vm):
+                    return vm
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return vm
+                self.cond.wait(min(left, 5))
+
+    def images(self):
+        out = []
+        if os.path.isdir(self.cfg.images_dir):
+            for n in sorted(os.listdir(self.cfg.images_dir)):
+                d = os.path.join(self.cfg.images_dir, n)
+                if os.path.exists(os.path.join(d, "rootfs.ext4")) and os.path.exists(os.path.join(d, "vmlinux")):
+                    out.append(n)
+        return out
+
+    # ---------- operations ----------
+    def create(self, req):
+        if not isinstance(req, dict):
+            raise ApiError(400, "body must be a JSON object")
+        unknown = set(req) - {"image", "vcpus", "mem_mib", "disk_gib", "ttl_seconds", "name"}
+        if unknown:
+            raise ApiError(400, f"unknown fields: {sorted(unknown)}")
+        image = req.get("image") or self.cfg.default_image
+        if not isinstance(image, str) or not IMAGE_RE.match(image) or image not in self.images():
+            raise ApiError(400, f"unknown image {image!r}; available: {self.images()}")
+        name = req.get("name") or ""
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            raise ApiError(400, "name must match [A-Za-z0-9._-]{0,64}")
+        vals = {}
+        for k, dflt in self.cfg.defaults.items():
+            v = req.get(k, dflt)
+            if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                raise ApiError(400, f"{k} must be a non-negative integer")
+            lim = self.cfg.limits[k]
+            if lim and v > lim:
+                raise ApiError(400, f"{k} exceeds limit {lim}")
+            vals[k] = v
+        if vals["vcpus"] < 1 or vals["mem_mib"] < 256 or vals["disk_gib"] < 4:
+            raise ApiError(400, "minimums: vcpus>=1, mem_mib>=256, disk_gib>=4")
+        ttl = vals.pop("ttl_seconds")
+        if self.cfg.limits["ttl_seconds"] and ttl == 0:
+            ttl = self.cfg.limits["ttl_seconds"]
+
+        with self.cond:
+            used = {v["slot"] for v in self.vms.values() if v.get("slot") is not None}
+            free = [s for s in range(self.cfg.slot_count) if s not in used]
+            if not free:
+                raise ApiError(503, "no free vm slots")
+            if self.cfg.max_total_mem:
+                total = sum(v["mem_mib"] for v in self.vms.values()) + vals["mem_mib"]
+                if total > self.cfg.max_total_mem:
+                    raise ApiError(503, "host memory budget exhausted")
+            vid = "vm-" + secrets.token_hex(5)
+            now = time.time()
+            vm = dict(id=vid, name=name, status="queued", desired="running", image=image,
+                      user=self.cfg.guest_user, slot=free[0], created_at=now, ready_at=None,
+                      expires_at=(now + ttl) if ttl else None, error=None, boot_seconds=None, **vals)
+            d = self.vm_dir(vid)
+            os.makedirs(d, mode=0o700)
+            with open(os.path.join(d, "params.env"), "w") as f:
+                f.write(f"VM_ID={vid}\nSLOT={vm['slot']}\nIMAGE={image}\nVCPUS={vm['vcpus']}\n"
+                        f"MEM_MIB={vm['mem_mib']}\nDISK_GIB={vm['disk_gib']}\nGUEST_USER={vm['user']}\n")
+            self.vms[vid] = vm
+            self.save(vm)
+            self.cond.notify_all()
+        log(f"{vid}: queued create {image} {vals} slot={vm['slot']}")
+        self.submit(self._create, vm)
+        return vm
+
+    def _create(self, vm):
+        if vm["status"] != "queued":
+            return
+        t0 = time.time()
+        self.update(vm, status="provisioning")
+        try:
+            self.run_script(vm, "vm-create.sh")
+        except Exception as e:
+            if vm["status"] == "deleting":
+                return
+            log(f"{vm['id']}: create failed: {e}")
+            self.kill_fc(vm["id"])
+            self.update(vm, status="failed", error=str(e))
+            return
+        if vm["status"] == "deleting":
+            return
+        self.update(vm, status="running", ready_at=time.time(), boot_seconds=round(time.time() - t0, 2))
+        log(f"{vm['id']}: running ({vm['boot_seconds']}s)")
+
+    def _run_op(self, vm, script, final):
+        try:
+            self.run_script(vm, script)
+        except Exception as e:
+            if vm["status"] != "deleting":
+                self.update(vm, status="failed" if final == "running" else "stopped", error=str(e))
+            return
+        if vm["status"] != "deleting":
+            self.update(vm, status=final, error=None, **({"ready_at": time.time()} if final == "running" else {}))
+
+    def start(self, vid):
+        vm = self.get(vid)
+        with self.cond:
+            if vm["status"] == "running":
+                return vm
+            if vm["status"] not in ("stopped", "failed") or not os.path.exists(os.path.join(self.vm_dir(vid), "vm.json")):
+                raise ApiError(409, f"cannot start vm in state {vm['status']}")
+            self.update(vm, status="starting", desired="running", error=None)
+        self.submit(self._run_op, vm, "vm-start.sh", "running")
+        return vm
+
+    def stop(self, vid):
+        vm = self.get(vid)
+        with self.cond:
+            if vm["status"] == "stopped":
+                return vm
+            if vm["status"] != "running":
+                raise ApiError(409, f"cannot stop vm in state {vm['status']}")
+            self.update(vm, status="stopping", desired="stopped")
+        self.submit(self._run_op, vm, "vm-stop.sh", "stopped")
+        return vm
+
+    def delete(self, vid):
+        vm = self.get(vid)
+        with self.cond:
+            if vm["status"] == "deleting":
+                return vm
+            self.update(vm, status="deleting", desired="deleted")
+            p = self.procs.get(vid)
+        if p:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except Exception:
+                pass
+        self.submit(self._delete, vm)
+        return vm
+
+    def _delete(self, vm):
+        vid = vm["id"]
+        # wait for any in-flight script to exit
+        for _ in range(100):
+            with self.lock:
+                if vid not in self.procs:
+                    break
+            time.sleep(0.1)
+        self.kill_fc(vid)
+        d = self.vm_dir(vid)
+        if os.path.isdir(d):
+            subprocess.run([os.path.join(self.cfg.scripts, "vm-destroy.sh"), d],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env=dict(os.environ, MICROVM_CONF=self.cfg.path))
+        if os.path.isdir(d):
+            subprocess.run(["rm", "-rf", "--one-file-system", d])
+        with self.cond:
+            self.vms.pop(vid, None)
+            self.cond.notify_all()
+        log(f"{vid}: deleted")
+
+    def credentials(self, vid):
+        vm = self.get(vid)
+        if vm["status"] != "running":
+            raise ApiError(409, f"vm is {vm['status']}; credentials available once running"
+                           + (f" (error: {vm['error']})" if vm.get("error") else ""))
+        d = self.vm_dir(vid)
+        with open(os.path.join(d, "id_ed25519")) as f:
+            priv = f.read()
+        with open(os.path.join(d, "id_ed25519.pub")) as f:
+            pub = f.read().strip()
+        hostkeys = []
+        try:
+            with open(os.path.join(d, "hostkeys.pub")) as f:
+                hostkeys = [l.strip() for l in f if l.strip()]
+        except FileNotFoundError:
+            pass
+        host, port, user = self.cfg.external_host, self.cfg.ssh_port_base + vm["slot"], vm["user"]
+        kh = "".join(f"[{host}]:{port} {k}\n" for k in hostkeys)
+        return {
+            "vm_id": vid, "user": user, "host": host, "port": port,
+            "private_key": priv, "public_key": pub, "host_keys": hostkeys, "known_hosts": kh,
+            "ssh_command": f"ssh -i {vid}.key -o UserKnownHostsFile={vid}.known_hosts -p {port} {user}@{host}",
+        }
+
+    def console(self, vid):
+        self.get(vid)
+        d = self.vm_dir(vid)
+        out = []
+        for name in ("provision.log", "console.log"):
+            try:
+                with open(os.path.join(d, name), "rb") as f:
+                    f.seek(0, 2)
+                    size = f.tell()
+                    f.seek(max(0, size - 65536))
+                    out.append(f"===== {name} =====\n" + f.read().decode("utf-8", "replace"))
+            except FileNotFoundError:
+                pass
+        return "\n".join(out)
+
+    # ---------- background ----------
+    def housekeeping(self):
+        while True:
+            time.sleep(5)
+            try:
+                now = time.time()
+                with self.lock:
+                    vms = list(self.vms.values())
+                for vm in vms:
+                    if vm.get("expires_at") and now > vm["expires_at"] and vm["status"] != "deleting":
+                        log(f"{vm['id']}: ttl expired")
+                        self.delete(vm["id"])
+                    elif vm["status"] == "running" and not self.pid_alive(vm["id"]):
+                        log(f"{vm['id']}: firecracker exited (guest shutdown/reboot or crash)")
+                        self.update(vm, status="stopped", desired="stopped")
+            except Exception:
+                log("housekeeping error: " + traceback.format_exc())
+
+
+def make_handler(mgr, expected_auth):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "fcvmd/1.0"
+        protocol_version = "HTTP/1.1"
+        timeout = 120
+
+        def log_message(self, fmt, *args):
+            log(f"{self.client_address[0]} {fmt % args}")
+
+        def send_json(self, status, obj):
+            body = (json.dumps(obj, indent=2) + "\n").encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def send_text(self, status, text):
+            body = text.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def authorized(self):
+            got = self.headers.get("Authorization", "")
+            return hmac.compare_digest(got.encode(), expected_auth.encode())
+
+        def body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 65536:
+                raise ApiError(413, "body too large")
+            raw = self.rfile.read(n) if n else b""
+            if not raw.strip():
+                return {}
+            try:
+                return json.loads(raw)
+            except ValueError:
+                raise ApiError(400, "invalid JSON")
+
+        def dispatch(self, method):
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            parts = [p for p in u.path.split("/") if p]
+            try:
+                wait = float(q.get("wait", ["0"])[0])
+            except ValueError:
+                wait = 0
+            try:
+                if parts == ["healthz"] and method == "GET":
+                    return self.send_json(200, {"ok": True})
+                if not self.authorized():
+                    time.sleep(0.25)
+                    return self.send_json(401, {"error": "unauthorized"})
+                if parts[:1] != ["v1"]:
+                    raise ApiError(404, "not found")
+                parts = parts[1:]
+                if parts == ["images"] and method == "GET":
+                    return self.send_json(200, {"images": mgr.images(), "default": mgr.cfg.default_image})
+                if parts == ["vms"] and method == "GET":
+                    with mgr.lock:
+                        return self.send_json(200, {"vms": [mgr.public(v) for v in mgr.vms.values()]})
+                if parts == ["vms"] and method == "POST":
+                    vm = mgr.create(self.body())
+                    if wait > 0:
+                        vm = mgr.wait_for(vm["id"], wait, lambda v: v["status"] not in TRANSITIONAL)
+                        if vm and vm["status"] == "running":
+                            return self.send_json(201, {"vm": mgr.public(vm), "credentials": mgr.credentials(vm["id"])})
+                        if vm and vm["status"] == "failed":
+                            return self.send_json(500, {"vm": mgr.public(vm), "error": vm.get("error")})
+                    return self.send_json(202, {"vm": mgr.public(vm)})
+                if len(parts) >= 2 and parts[0] == "vms":
+                    vid = parts[1]
+                    if not ID_RE.match(vid):
+                        raise ApiError(404, "no such vm")
+                    rest = parts[2:]
+                    if rest == [] and method == "GET":
+                        mgr.get(vid)
+                        vm = mgr.wait_for(vid, wait, lambda v: v["status"] not in TRANSITIONAL) if wait > 0 else mgr.get(vid)
+                        if vm is None:
+                            raise ApiError(404, "no such vm (deleted)")
+                        return self.send_json(200, {"vm": mgr.public(vm)})
+                    if rest == [] and method == "DELETE":
+                        return self.send_json(202, {"vm": mgr.public(mgr.delete(vid))})
+                    if rest == ["credentials"] and method == "GET":
+                        mgr.get(vid)
+                        if wait > 0:
+                            mgr.wait_for(vid, wait, lambda v: v["status"] not in TRANSITIONAL)
+                        return self.send_json(200, mgr.credentials(vid))
+                    if rest == ["console"] and method == "GET":
+                        return self.send_text(200, mgr.console(vid))
+                    if rest == ["start"] and method == "POST":
+                        return self.send_json(202, {"vm": mgr.public(mgr.start(vid))})
+                    if rest == ["stop"] and method == "POST":
+                        return self.send_json(202, {"vm": mgr.public(mgr.stop(vid))})
+                raise ApiError(404, "not found")
+            except ApiError as e:
+                return self.send_json(e.status, {"error": e.message})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                log("handler error: " + traceback.format_exc())
+                return self.send_json(500, {"error": f"internal error: {e}"})
+
+        def do_GET(self):
+            self.dispatch("GET")
+
+        def do_POST(self):
+            self.dispatch("POST")
+
+        def do_DELETE(self):
+            self.dispatch("DELETE")
+
+    return Handler
+
+
+def main():
+    cfg = Config(os.environ.get("MICROVM_CONF", "/etc/microvm/microvm.conf"))
+    with open(cfg.token_file) as f:
+        token = f.read().strip()
+    if len(token) < 32:
+        sys.exit("api token too short (need >= 32 chars; generate with: openssl rand -hex 32)")
+    expected = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+
+    mgr = Manager(cfg)
+    mgr.load()
+    threading.Thread(target=mgr.housekeeping, daemon=True).start()
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+        request_queue_size = 64
+
+    srv = Server((cfg.listen, cfg.port), make_handler(mgr, expected))
+    scheme = "http"
+    if cfg.tls_cert and cfg.tls_key and os.path.exists(cfg.tls_cert):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(cfg.tls_cert, cfg.tls_key)
+        # handshake happens lazily in the per-connection thread, not in the accept loop
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+        scheme = "https"
+    else:
+        log("WARNING: TLS disabled - tokens and private keys travel in cleartext")
+    signal.signal(signal.SIGTERM, lambda *a: (log("SIGTERM, exiting (VMs keep running)"), os._exit(0)))
+    log(f"fcvmd listening on {scheme}://{cfg.listen}:{cfg.port} ({len(mgr.images())} images, {cfg.slot_count} slots)")
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

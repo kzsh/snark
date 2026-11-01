@@ -1,0 +1,33 @@
+[Unit]
+Description=fcvmd - Firecracker Debian microVM provisioning API
+Wants=microvm-net.service network-online.target
+After=microvm-net.service network-online.target
+
+[Service]
+Type=simple
+User=microvm
+Group=microvm
+SupplementaryGroups=kvm
+Environment=MICROVM_CONF=/etc/microvm/microvm.conf
+Environment=TMPDIR=/var/lib/microvm/tmp
+ExecStart=/usr/bin/python3 -u /opt/microvm/service/fcvmd.py
+Restart=always
+RestartSec=2
+# VMs are children of the daemon; keep them alive across daemon restarts/upgrades.
+KillMode=process
+LimitNOFILE=65536
+TasksMax=infinity
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/microvm
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
