@@ -29,6 +29,11 @@ IPT_ONLY=1 "$(dirname "$0")/net-down.sh"
 # --- filter --------------------------------------------------------------------
 iptables -N FCVM-FWD
 iptables -A FCVM-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+if [ "${NET_SSH_NEWCONN_PER_MIN:-0}" -gt 0 ]; then
+    iptables -A FCVM-FWD -o "$BRIDGE" -p tcp --dport 22 -m conntrack --ctstate DNAT,NEW \
+        -m hashlimit --hashlimit-name fcvm-ssh --hashlimit-mode srcip,dstip \
+        --hashlimit-above "$NET_SSH_NEWCONN_PER_MIN/minute" --hashlimit-burst "$NET_SSH_NEWCONN_PER_MIN" -j DROP
+fi
 iptables -A FCVM-FWD -o "$BRIDGE" -p tcp --dport 22 -m conntrack --ctstate DNAT -j ACCEPT
 iptables -A FCVM-FWD -i "$BRIDGE" -o "$BRIDGE" -j DROP
 if [ "${BLOCK_PRIVATE_NETS:-1}" = 1 ]; then
@@ -46,6 +51,15 @@ iptables -N FCVM-IN
 iptables -A FCVM-IN -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 iptables -A FCVM-IN -j DROP
 iptables -I INPUT 1 -i "$BRIDGE" -j FCVM-IN
+
+# API flood ceiling (never applies to loopback)
+iptables -N FCVM-API
+if [ "${NET_API_NEWCONN_PER_MIN:-0}" -gt 0 ]; then
+    iptables -A FCVM-API -p tcp --dport "$API_PORT" -m conntrack --ctstate NEW \
+        -m hashlimit --hashlimit-name fcvm-api --hashlimit-mode srcip \
+        --hashlimit-above "$NET_API_NEWCONN_PER_MIN/minute" --hashlimit-burst "$NET_API_NEWCONN_PER_MIN" -j DROP
+fi
+iptables -I INPUT 1 ! -i lo -p tcp --dport "$API_PORT" -j FCVM-API
 
 # --- nat -----------------------------------------------------------------------
 iptables -t nat -N FCVM-DNAT

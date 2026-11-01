@@ -146,21 +146,51 @@ fcvm delete vm-xxxx
 ## Operations
 * `systemctl restart fcvmd`: VMs keep running (`KillMode=process`) and are re-adopted.
 * After a host reboot, VMs that were running restart automatically (`AUTOSTART=1`) with the same IP, port and keys.
-* Logs: `journalctl -u fcvmd`. Per-VM files: `/var/lib/microvm/vms/<id>/{provision.log,console.log}`.
+* Logs: `journalctl -u fcvmd` and `journalctl -u 'microvm@*'`; `systemctl list-units 'microvm@*'` lists running VMs. Per-VM files: `/var/lib/microvm/vms/<id>/{provision.log,console.log}`.
 * Capacity: `SLOT_COUNT` (64) concurrent VMs, plus a `MAX_TOTAL_MEM_MIB` memory budget.
 * External access: clients connect to `EXTERNAL_HOST:22000-22063` and `:8443`. For access from outside the
   LAN, forward those ports on the router (or set `EXTERNAL_HOST` to a public name or IP).
 * Uninstall: `systemctl disable --now fcvmd microvm-net && /opt/microvm/setup/net-down.sh`.
 
+## Rate limiting (agent-friendly)
+LLM agents often drive VMs with many short `ssh host cmd` connections, which looks like a brute-force
+pattern. So:
+
+* **VM ssh** is key-only (Ed25519) and can't be brute-forced, so there is no throttling. There is only a
+  kernel-level flood ceiling of `NET_SSH_NEWCONN_PER_MIN=1200` new connections per minute, counted per
+  source IP per VM.
+* Guest sshd allows `MaxStartups 100:30:300` and `MaxSessions 64`.
+* `fcvm ssh` multiplexes over one connection (ControlMaster, 10 min). Agents should do the same:
+  `-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cm-%C`.
+* **API failed auth:** after `AUTH_FAIL_LIMIT` failures per `AUTH_FAIL_WINDOW`, *invalid* requests from
+  that IP get `429` with `Retry-After`. Requests with the valid token are never blocked, so agents
+  behind the same NAT keep working.
+* **API authenticated budget:** `REQ_RATE_PER_SEC=20` with burst 200 per IP. Use `?wait=` long-polls
+  instead of tight polling.
+* **API connections:** `MAX_CONN_PER_IP=64`, `MAX_CONN_TOTAL=512`, plus a kernel flood ceiling
+  (`NET_API_NEWCONN_PER_MIN`).
+
 ## Security notes
+* **Firecracker jailer** (`USE_JAILER=1`, the default). Each VM runs in its own systemd unit
+  `microvm@<id>.service`:
+  * The jailer builds a chroot (`/var/lib/microvm/jail/firecracker/<id>/root`) with only the VM's disk,
+    kernel and config, plus `/dev/kvm` and `/dev/net/tun`.
+  * It pivots into a private mount namespace and drops to a per-VM uid/gid (`JAIL_UID_BASE+slot`).
+    Firecracker's seccomp filters then apply.
+  * The VM's tap is owned by that uid only, so a compromised VMM can't open another VM's network.
+    It also can't read another VM's disk or any host files.
+  * The daemon stays unprivileged. A polkit rule (`/etc/polkit-1/rules.d/50-microvm.rules`) lets user
+    `microvm` start, stop and kill only `microvm@vm-<10 hex>.service`. All root-side helpers
+    (`setup/jail-*.sh`) validate the VM id and treat the state dir as untrusted.
+  * Not used: `--new-pid-ns` (doesn't fit a systemd service; per-VM uid plus no `/proc` in the jail
+    covers it) and jailer cgroups (the units sit in systemd's cgroups).
+  * Host shutdown stops each VM unit gracefully (Ctrl-Alt-Del, `STOP_GRACE_SECONDS`).
 * All keys are elliptic curve:
   * per-VM client keys are Ed25519;
   * each guest's SSH host key is Ed25519 only, generated in the guest at first boot;
   * the TLS key is ECDSA P-384.
 * Guest sshd accepts only Ed25519 keys and Curve25519 key exchange, preferring the post-quantum hybrids
   `mlkem768x25519` and `sntrup761x25519`. Ciphers are AEAD only.
-* Firecracker runs unprivileged, with its built-in seccomp filters, as user `microvm`. It doesn't use the
-  jailer (chroot plus per-VM uid). Add the jailer if you'll host mutually hostile tenants.
 * Private keys live in `/var/lib/microvm/vms/<id>/` (mode 0600, dir 0700). They can be re-fetched
   until the VM is deleted.
 * The API token is compared in constant time. Failed attempts are delayed 250 ms.

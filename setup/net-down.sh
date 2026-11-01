@@ -12,6 +12,7 @@ del_jumps() { # table chain target
 }
 del_jumps filter FORWARD FCVM-FWD
 del_jumps filter INPUT FCVM-IN
+del_jumps filter INPUT FCVM-API
 del_jumps nat PREROUTING FCVM-DNAT
 del_jumps nat OUTPUT FCVM-DNAT
 del_jumps nat POSTROUTING FCVM-SNAT

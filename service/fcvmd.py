@@ -85,12 +85,93 @@ class Config:
         self.max_total_mem = g("MAX_TOTAL_MEM_MIB", 0)
         self.max_parallel = g("MAX_PARALLEL_CREATES", 4)
         self.autostart = c.get("AUTOSTART", "1") == "1"
+        self.use_jailer = c.get("USE_JAILER", "0") == "1"
+        self.auth_fail_limit = g("AUTH_FAIL_LIMIT", 10)
+        self.auth_fail_window = g("AUTH_FAIL_WINDOW", 300)
+        self.req_rate = float(c.get("REQ_RATE_PER_SEC", "20"))
+        self.req_burst = g("REQ_BURST", 200)
+        self.conn_per_ip = g("MAX_CONN_PER_IP", 64)
+        self.conn_total = g("MAX_CONN_TOTAL", 512)
 
 
 class ApiError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status, self.message = status, message
+
+
+class RateLimiter:
+    """Per-client-IP protections for the API.
+
+    * failed auth: after AUTH_FAIL_LIMIT failures within AUTH_FAIL_WINDOW, further *invalid* requests
+      from that IP get 429 without a token check. Requests carrying the valid token are never blocked
+      by failures (other agents behind the same NAT must keep working); with a 256-bit token this
+      limiter is about noise/CPU, not guessability.
+    * request budget: token bucket per IP (REQ_RATE_PER_SEC, burst REQ_BURST) for authenticated calls.
+      Long-polls (?wait=) count once, so polling agents should use them.
+    * concurrent connections: per IP and total (long-polls hold a connection + thread).
+    """
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.lock = threading.Lock()
+        self.fails = {}    # ip -> [timestamps]
+        self.buckets = {}  # ip -> [tokens, last]
+        self.conns = {}    # ip -> count
+        self.total = 0
+
+    def blocked_for_failures(self, ip):
+        with self.lock:
+            now = time.monotonic()
+            f = [t for t in self.fails.get(ip, []) if now - t < self.cfg.auth_fail_window]
+            self.fails[ip] = f
+            if self.cfg.auth_fail_limit and len(f) >= self.cfg.auth_fail_limit:
+                return int(self.cfg.auth_fail_window - (now - f[0])) + 1
+            return 0
+
+    def record_failure(self, ip):
+        with self.lock:
+            self.fails.setdefault(ip, []).append(time.monotonic())
+
+    def take(self, ip):
+        if self.cfg.req_rate <= 0:
+            return 0
+        with self.lock:
+            now = time.monotonic()
+            tokens, last = self.buckets.get(ip, [float(self.cfg.req_burst), now])
+            tokens = min(float(self.cfg.req_burst), tokens + (now - last) * self.cfg.req_rate)
+            if tokens < 1:
+                self.buckets[ip] = [tokens, now]
+                return int((1 - tokens) / self.cfg.req_rate) + 1
+            self.buckets[ip] = [tokens - 1, now]
+            return 0
+
+    def conn_open(self, ip):
+        with self.lock:
+            if self.total >= self.cfg.conn_total or self.conns.get(ip, 0) >= self.cfg.conn_per_ip:
+                return False
+            self.total += 1
+            self.conns[ip] = self.conns.get(ip, 0) + 1
+            return True
+
+    def conn_close(self, ip):
+        with self.lock:
+            self.total -= 1
+            n = self.conns.get(ip, 1) - 1
+            if n <= 0:
+                self.conns.pop(ip, None)
+            else:
+                self.conns[ip] = n
+
+    def prune(self):
+        with self.lock:
+            now = time.monotonic()
+            for ip in [i for i, f in self.fails.items() if not f or now - f[-1] > self.cfg.auth_fail_window]:
+                del self.fails[ip]
+            full = float(self.cfg.req_burst)
+            for ip in [i for i, (t, l) in self.buckets.items()
+                       if min(full, t + (now - l) * self.cfg.req_rate) >= full]:
+                del self.buckets[ip]
 
 
 class Manager:
@@ -432,18 +513,19 @@ class Manager:
                 now = time.time()
                 with self.lock:
                     vms = list(self.vms.values())
+                alive = self.alive_set() if any(v["status"] == "running" for v in vms) else set()
                 for vm in vms:
                     if vm.get("expires_at") and now > vm["expires_at"] and vm["status"] != "deleting":
                         log(f"{vm['id']}: ttl expired")
                         self.delete(vm["id"])
-                    elif vm["status"] == "running" and not self.pid_alive(vm["id"]):
+                    elif vm["status"] == "running" and vm["id"] not in alive and not self.pid_alive(vm["id"]):
                         log(f"{vm['id']}: firecracker exited (guest shutdown/reboot or crash)")
                         self.update(vm, status="stopped", desired="stopped")
             except Exception:
                 log("housekeeping error: " + traceback.format_exc())
 
 
-def make_handler(mgr, expected_auth):
+def make_handler(mgr, expected_auth, limiter):
     class Handler(BaseHTTPRequestHandler):
         server_version = "fcvmd/1.0"
         protocol_version = "HTTP/1.1"
@@ -473,6 +555,15 @@ def make_handler(mgr, expected_auth):
             got = self.headers.get("Authorization", "")
             return hmac.compare_digest(got.encode(), expected_auth.encode())
 
+        def too_many(self, retry_after, why):
+            body = (json.dumps({"error": f"rate limited: {why}", "retry_after": retry_after}) + "\n").encode()
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Retry-After", str(retry_after))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def body(self):
             n = int(self.headers.get("Content-Length") or 0)
             if n > 65536:
@@ -496,9 +587,18 @@ def make_handler(mgr, expected_auth):
             try:
                 if parts == ["healthz"] and method == "GET":
                     return self.send_json(200, {"ok": True})
+                ip = self.client_address[0]
                 if not self.authorized():
+                    wait_s = limiter.blocked_for_failures(ip)
+                    if wait_s:
+                        return self.too_many(wait_s, "too many failed authentication attempts")
+                    limiter.record_failure(ip)
+                    log(f"auth failure from {ip}")
                     time.sleep(0.25)
                     return self.send_json(401, {"error": "unauthorized"})
+                wait_s = limiter.take(ip)
+                if wait_s:
+                    return self.too_many(wait_s, "request rate")
                 if parts[:1] != ["v1"]:
                     raise ApiError(404, "not found")
                 parts = parts[1:]
@@ -573,12 +673,32 @@ def main():
     mgr.load()
     threading.Thread(target=mgr.housekeeping, daemon=True).start()
 
+    limiter = RateLimiter(cfg)
+
     class Server(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
-        request_queue_size = 64
+        request_queue_size = 128
 
-    srv = Server((cfg.listen, cfg.port), make_handler(mgr, expected))
+        def process_request(self, request, client_address):
+            if not limiter.conn_open(client_address[0]):
+                self.shutdown_request(request)  # over connection cap: drop before spawning a thread
+                return
+            super().process_request(request, client_address)
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                limiter.conn_close(client_address[0])
+
+    def prune_loop():
+        while True:
+            time.sleep(60)
+            limiter.prune()
+    threading.Thread(target=prune_loop, daemon=True).start()
+
+    srv = Server((cfg.listen, cfg.port), make_handler(mgr, expected, limiter))
     scheme = "http"
     if cfg.tls_cert and cfg.tls_key and os.path.exists(cfg.tls_cert):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
