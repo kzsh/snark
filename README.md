@@ -1,0 +1,134 @@
+# microvm-host
+
+HTTP(S) API that boots **Debian 13 Firecracker microVMs** on this host, generates a unique SSH
+keypair per VM, installs it in the guest, and hands the credentials back to the caller.
+Boot to ssh-ready takes about 6 s.
+
+```
+client ──HTTPS + Bearer token──▶ fcvmd (python, user "microvm")
+                                   │ runs scripts/vm-{create,start,stop,destroy}.sh
+                                   ▼
+                       firecracker ×N (KVM, user "microvm")
+                                   │ tap fctapN on bridge fcbr0 (172.30.0.0/24, NAT egress)
+host:22000+N ──DNAT──▶ 172.30.0.(10+N):22
+```
+
+## Why not an existing framework
+* **NVIDIA OpenShell**: a policy-enforcing sandbox runtime for AI agents, with its own gateway and CLI. It doesn't
+  provide "plain Debian VM + SSH creds over a simple authenticated HTTP API".
+* **Weave Ignite / flintlock**: archived or unmaintained.
+* **firecracker-containerd / Kata**: container runtimes, not "give me a VM with SSH".
+* **E2B**: the open-source infra needs Nomad, Consul and GCP.
+
+So this repo is small and purpose-built, modelled on fly.io Machines:
+* a per-host daemon with a persistent state machine;
+* async create plus `?wait=` long-poll;
+* a tiny guest init driven by injected config.
+
+## Layout
+| path | what |
+|---|---|
+| `setup/install.sh` | one-time root install (user, files, token, TLS, systemd, ufw, self-test) |
+| `setup/net-up.sh` / `net-down.sh` | root: bridge, tap pool owned by `microvm`, NAT/DNAT, isolation |
+| `scripts/build-image.sh` | **unprivileged**: Debian genericcloud image to Firecracker rootfs (debugfs, no mounts) |
+| `scripts/vm-*.sh` | per-VM create/start/stop/destroy (unprivileged) |
+| `guest/` | `fcvm-init` (sets IP, user, authorized_keys and host keys from kernel cmdline `fcvm.*`), readiness unit |
+| `service/fcvmd.py` | the API daemon (stdlib only) |
+| `client/fcvm` | client CLI (bash, curl, jq) |
+
+Installed paths:
+* code: `/opt/microvm`
+* config: `/etc/microvm/microvm.conf`
+* token: `/etc/microvm/api-token`
+* TLS cert: `/etc/microvm/tls/`
+* state: `/var/lib/microvm/{images,vms}`
+
+## Install
+```
+sudo ./setup/install.sh          # runs an end-to-end self-test at the end
+sudo cat /etc/microvm/api-token  # the expected "Authorization: Bearer <token>"
+```
+Rotate the token with `openssl rand -hex 32 | sudo tee /etc/microvm/api-token && sudo systemctl restart fcvmd`.
+
+## API
+Every `/v1` route needs the header `Authorization: Bearer <token>`.
+
+The TLS cert is self-signed. Give clients `/etc/microvm/tls/cert.pem` (`curl --cacert`), or put a real
+cert or reverse proxy in front.
+
+| method | path | notes |
+|---|---|---|
+| POST | `/v1/vms?wait=300` | sync: blocks until ready, returns `201 {vm, credentials}` |
+| POST | `/v1/vms` | async job: `202 {vm}` with `status: queued/provisioning` |
+| GET | `/v1/vms/{id}?wait=60` | long-polls until not transitional |
+| GET | `/v1/vms/{id}/credentials[?wait=N]` | `409` until running |
+| GET | `/v1/vms` | list |
+| GET | `/v1/vms/{id}/console` | provisioning log plus serial console (debugging) |
+| POST | `/v1/vms/{id}/stop` or `/start` | VM keeps its disk, credentials and ssh port |
+| DELETE | `/v1/vms/{id}` | kill and delete everything (also works mid-provisioning) |
+| GET | `/v1/images`, `/healthz` | `/healthz` needs no auth |
+
+The create body is optional:
+
+```json
+{"vcpus":2,"mem_mib":2048,"disk_gib":10,"ttl_seconds":3600,"name":"ci-42","image":"debian-13"}
+```
+
+Defaults and limits are in `microvm.conf`. A VM with `ttl_seconds` set is deleted automatically when it expires.
+
+States:
+* `queued` → `provisioning` → `running`, or `failed` (the error is in `.error` and `/console`);
+* `stopping` → `stopped` → `starting` → `running`;
+* `deleting` → gone.
+
+A credentials response looks like:
+
+```json
+{"vm_id":"vm-…","user":"debian","host":"192.0.2.10","port":22000,
+ "private_key":"-----BEGIN OPENSSH PRIVATE KEY-----…","public_key":"ssh-ed25519 …",
+ "host_keys":["ssh-ed25519 …"],"known_hosts":"[192.0.2.10]:22000 ssh-ed25519 …\n",
+ "ssh_command":"ssh -i vm-….key -o UserKnownHostsFile=vm-….known_hosts -p 22000 debian@192.0.2.10"}
+```
+
+`known_hosts` contains the guest's own host keys. The guest reports them over the serial console at
+first boot, so clients can use `StrictHostKeyChecking=yes` without trust-on-first-use.
+
+### Examples
+```
+curl --cacert cert.pem -H "Authorization: Bearer $TOKEN" -d '{}' "https://192.0.2.10:8443/v1/vms?wait=300"
+
+export FCVM_URL=https://192.0.2.10:8443 FCVM_TOKEN=… FCVM_CACERT=cert.pem
+fcvm create 2 2048 20          # saves vm-xxxx.key / vm-xxxx.known_hosts
+fcvm ssh vm-xxxx
+fcvm create-async; fcvm status vm-xxxx 120; fcvm creds vm-xxxx
+fcvm delete vm-xxxx
+```
+
+## Guests
+* Image: Debian 13 genericcloud with cloud-init disabled. Kernel: the Firecracker CI 6.1 build.
+* User: `debian`, with passwordless sudo.
+* SSH: password login and root login are disabled.
+* Disk: root fs grows to `disk_gib` on first boot.
+* Network egress: NAT to the internet.
+* Isolation: guests can't reach the host, the LAN, RFC1918 ranges or other guests (`BLOCK_PRIVATE_NETS=1`).
+* Rebuild or add images as the service user. Running VMs are unaffected:
+  ```
+  sudo -u microvm env TMPDIR=/var/lib/microvm/tmp /opt/microvm/scripts/build-image.sh debian-13
+  sudo -u microvm env TMPDIR=/var/lib/microvm/tmp /opt/microvm/scripts/build-image.sh debian-12
+  ```
+
+## Operations
+* `systemctl restart fcvmd`: VMs keep running (`KillMode=process`) and are re-adopted.
+* After a host reboot, VMs that were running restart automatically (`AUTOSTART=1`) with the same IP, port and keys.
+* Logs: `journalctl -u fcvmd`. Per-VM files: `/var/lib/microvm/vms/<id>/{provision.log,console.log}`.
+* Capacity: `SLOT_COUNT` (64) concurrent VMs, plus a `MAX_TOTAL_MEM_MIB` memory budget.
+* External access: clients connect to `EXTERNAL_HOST:22000-22063` and `:8443`. For access from outside the
+  LAN, forward those ports on the router (or set `EXTERNAL_HOST` to a public name or IP).
+* Uninstall: `systemctl disable --now fcvmd microvm-net && /opt/microvm/setup/net-down.sh`.
+
+## Security notes
+* Firecracker runs unprivileged, with its built-in seccomp filters, as user `microvm`. It doesn't use the
+  jailer (chroot plus per-VM uid). Add the jailer if you'll host mutually hostile tenants.
+* Private keys live in `/var/lib/microvm/vms/<id>/` (mode 0600, dir 0700). They can be re-fetched
+  until the VM is deleted.
+* The API token is compared in constant time. Failed attempts are delayed 250 ms.

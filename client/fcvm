@@ -1,0 +1,46 @@
+#!/bin/bash
+# fcvm - client for the fcvmd microVM API.
+#   export FCVM_URL=https://192.0.2.10:8443 FCVM_TOKEN=<token> [FCVM_CACERT=fcvmd-ca.pem | FCVM_INSECURE=1]
+#   fcvm create [vcpus] [mem_mib] [disk_gib] [ttl_seconds]   # waits, saves ./<id>.key + ./<id>.known_hosts
+#   fcvm create-async [...]          # returns immediately with job/vm id
+#   fcvm status <id> [wait_seconds]  # long-polls while provisioning
+#   fcvm creds <id>                  # fetch credentials, save key + known_hosts
+#   fcvm ssh <id> [cmd...]           # ssh using saved files
+#   fcvm list | images | console <id> | start <id> | stop <id> | delete <id>
+set -euo pipefail
+: "${FCVM_URL:?set FCVM_URL}" "${FCVM_TOKEN:?set FCVM_TOKEN}"
+CURL=(curl -sS --fail-with-body -H "Authorization: Bearer $FCVM_TOKEN")
+[ -n "${FCVM_CACERT:-}" ] && CURL+=(--cacert "$FCVM_CACERT")
+[ "${FCVM_INSECURE:-0}" = 1 ] && CURL+=(-k)
+
+body() { jq -nc --argjson v "${1:-null}" --argjson m "${2:-null}" --argjson d "${3:-null}" --argjson t "${4:-null}" \
+    '{vcpus:$v,mem_mib:$m,disk_gib:$d,ttl_seconds:$t}|with_entries(select(.value!=null))'; }
+
+save_creds() { # json on stdin
+    local j id; j=$(cat); id=$(jq -r .vm_id <<<"$j")
+    umask 077
+    jq -r .private_key <<<"$j" > "$id.key"
+    jq -r .known_hosts <<<"$j" > "$id.known_hosts"
+    jq -r '"\(.user) \(.host) \(.port)"' <<<"$j" > "$id.target"
+    echo "saved $id.key $id.known_hosts" >&2
+    echo "ssh -i $id.key -o UserKnownHostsFile=$id.known_hosts -o StrictHostKeyChecking=yes -p $(jq -r .port <<<"$j") $(jq -r .user <<<"$j")@$(jq -r .host <<<"$j")"
+}
+
+cmd=${1:-help}; shift || true
+case "$cmd" in
+    create)
+        r=$("${CURL[@]}" -H 'Content-Type: application/json' -d "$(body "$@")" "$FCVM_URL/v1/vms?wait=300")
+        if jq -e .credentials >/dev/null <<<"$r"; then jq -c .vm <<<"$r" >&2; jq .credentials <<<"$r" | save_creds
+        else jq . <<<"$r"; fi ;;
+    create-async) "${CURL[@]}" -H 'Content-Type: application/json' -d "$(body "$@")" "$FCVM_URL/v1/vms" | jq . ;;
+    status)  "${CURL[@]}" "$FCVM_URL/v1/vms/$1?wait=${2:-0}" | jq . ;;
+    creds)   "${CURL[@]}" "$FCVM_URL/v1/vms/$1/credentials?wait=${2:-300}" | save_creds ;;
+    ssh)     id=$1; shift; read -r u h p < "$id.target"
+             exec ssh -i "$id.key" -o UserKnownHostsFile="$id.known_hosts" -o StrictHostKeyChecking=yes -p "$p" "$u@$h" "$@" ;;
+    list)    "${CURL[@]}" "$FCVM_URL/v1/vms" | jq -r '.vms[] | [.id, .status, .name, "\(.ssh_host):\(.ssh_port)", "\(.vcpus)cpu/\(.mem_mib)M/\(.disk_gib)G"] | @tsv' ;;
+    images)  "${CURL[@]}" "$FCVM_URL/v1/images" | jq . ;;
+    console) "${CURL[@]}" "$FCVM_URL/v1/vms/$1/console" ;;
+    start|stop) "${CURL[@]}" -X POST "$FCVM_URL/v1/vms/$1/$cmd" | jq . ;;
+    delete)  "${CURL[@]}" -X DELETE "$FCVM_URL/v1/vms/$1" | jq . ; rm -f "$1.key" "$1.known_hosts" "$1.target" ;;
+    *) sed -n '2,10p' "$0"; exit 1 ;;
+esac
