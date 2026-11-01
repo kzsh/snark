@@ -5,7 +5,7 @@
 #   fcvm create-async [...]          # returns immediately with job/vm id
 #   fcvm status <id> [wait_seconds]  # long-polls while provisioning
 #   fcvm creds <id>                  # fetch credentials, save key + known_hosts
-#   fcvm ssh <id> [cmd...]           # ssh using saved files
+#   fcvm ssh <id> [cmd...]           # ssh using saved files (connection is multiplexed/reused for 10 min)
 #   fcvm list | images | console <id> | start <id> | stop <id> | delete <id>
 set -euo pipefail
 : "${FCVM_URL:?set FCVM_URL}" "${FCVM_TOKEN:?set FCVM_TOKEN}"
@@ -35,8 +35,11 @@ case "$cmd" in
     create-async) "${CURL[@]}" -H 'Content-Type: application/json' -d "$(body "$@")" "$FCVM_URL/v1/vms" | jq . ;;
     status)  "${CURL[@]}" "$FCVM_URL/v1/vms/$1?wait=${2:-0}" | jq . ;;
     creds)   "${CURL[@]}" "$FCVM_URL/v1/vms/$1/credentials?wait=${2:-300}" | save_creds ;;
-    ssh)     id=$1; shift; read -r u h p < "$id.target"
-             exec ssh -i "$id.key" -o UserKnownHostsFile="$id.known_hosts" -o StrictHostKeyChecking=yes -p "$p" "$u@$h" "$@" ;;
+    ssh)     # multiplexed: repeated `fcvm ssh <id> cmd` calls reuse one TCP/ssh connection (fast, flood-limit friendly)
+             id=$1; shift; read -r u h p < "$id.target"; mkdir -p "${XDG_RUNTIME_DIR:-/tmp}/fcvm-ssh"
+             exec ssh -i "$id.key" -o UserKnownHostsFile="$id.known_hosts" -o StrictHostKeyChecking=yes \
+                 -o ControlMaster=auto -o ControlPersist=10m -o ControlPath="${XDG_RUNTIME_DIR:-/tmp}/fcvm-ssh/%C" \
+                 -o ServerAliveInterval=30 -p "$p" "$u@$h" "$@" ;;
     list)    "${CURL[@]}" "$FCVM_URL/v1/vms" | jq -r '.vms[] | [.id, .status, .name, "\(.ssh_host):\(.ssh_port)", "\(.vcpus)cpu/\(.mem_mib)M/\(.disk_gib)G"] | @tsv' ;;
     images)  "${CURL[@]}" "$FCVM_URL/v1/images" | jq . ;;
     console) "${CURL[@]}" "$FCVM_URL/v1/vms/$1/console" ;;
