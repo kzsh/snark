@@ -49,6 +49,9 @@ def main():
             zone = resp["result"][0]
             break
         tried.append(f"{name}: HTTP {code}" + ("" if code == 200 else f" ({errs(resp)})"))
+    if not zone and any("9109" in t for t in tried):
+        sys.exit("Cloudflare rejected the token from this host's IP (error 9109): the token has Client IP Address "
+                 "Filtering. Allow this host's public IP on the token or remove the filter. Tried: " + ", ".join(tried))
     if not zone:
         sys.exit("no Cloudflare zone for %s visible to this token. Tried: %s.\n"
                  "The token needs Zone -> DNS -> Edit with Zone Resources including the parent zone." % (fqdn, ", ".join(tried)))

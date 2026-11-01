@@ -44,6 +44,10 @@ if ZONE in zones:
     d = get(token, f"https://api.cloudflare.com/client/v4/zones/{zid}/dns_records?per_page=1")
     print(f"dns records readable: {d.get('success')} | errors: {d.get('errors') or 'none'}")
     print("\nOK: token can manage DNS for", ZONE, "- re-run the installer.")
+elif any(e.get("code") == 9109 for e in z.get("errors") or []):
+    print("\nPROBLEM: the token has Client IP Address Filtering and this host's public IP is not allowed.\n"
+          "  Dashboard -> My Profile -> API Tokens -> Edit -> Client IP Address Filtering:\n"
+          "  add this IP (see the error above) or remove the filter (renewals break if a filtered home IP changes).")
 else:
     print(f"\nPROBLEM: token cannot see zone {ZONE}. In the Cloudflare dashboard, edit the token:\n"
           f"  Permissions: Zone -> DNS -> Edit\n  Zone Resources: Include -> Specific zone -> {ZONE}")
