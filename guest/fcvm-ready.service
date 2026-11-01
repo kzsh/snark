@@ -1,7 +1,7 @@
 [Unit]
 Description=microvm-host readiness signal (reports ssh host keys on serial console)
 After=ssh.service fcvm-init.service systemd-networkd.service
-Wants=ssh.service
+Requires=ssh.service
 ConditionKernelCommandLine=fcvm.user
 
 [Service]

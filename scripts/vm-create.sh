@@ -14,7 +14,7 @@ want=$((DISK_GIB * 1024 * 1024 * 1024))
 [ "$want" -gt "$base" ] && truncate -s "$want" "$VM_DIR/rootfs.ext4"   # guest grows fs on boot
 ln -f "$IMG_DIR/vmlinux" "$VM_DIR/vmlinux" 2>/dev/null || cp "$IMG_DIR/vmlinux" "$VM_DIR/vmlinux"
 
-log "generating ssh credentials"
+log "generating ssh credentials (ed25519)"
 rm -f "$VM_DIR/id_ed25519" "$VM_DIR/id_ed25519.pub"
 ssh-keygen -q -t ed25519 -N '' -C "$GUEST_USER@$VM_ID" -f "$VM_DIR/id_ed25519"
 chmod 0600 "$VM_DIR/id_ed25519"

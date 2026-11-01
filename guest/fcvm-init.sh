@@ -63,6 +63,7 @@ if [ -n "$KEY_B64" ]; then
     chmod 0600 "$HOME_DIR/.ssh/authorized_keys"
 fi
 
-# --- ssh host keys (unique per VM, generated on first boot) -----------------
-ssh-keygen -A >/dev/null
+# --- ssh host key (unique per VM, generated on first boot): Ed25519 only -----
+rm -f /etc/ssh/ssh_host_rsa_key* /etc/ssh/ssh_host_ecdsa_key* /etc/ssh/ssh_host_dsa_key*
+[ -s /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -C "root@${HN:-fcvm}" -f /etc/ssh/ssh_host_ed25519_key
 log "configured"
