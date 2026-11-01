@@ -125,7 +125,7 @@ systemctl --no-pager --lines=5 status fcvmd.service | sed -n '1,12p'
 
 if [ $SELFTEST = 1 ]; then
     say "self-test (log: /var/log/microvm-selftest.log)"
-    /opt/microvm/setup/selftest.sh 2>&1 | tee /var/log/microvm-selftest.log
+    /opt/microvm/setup/selftest.sh 2>&1 | tee /var/log/microvm-selftest.log || echo "!! self-test reported failures (see above)"
     chmod 0644 /var/log/microvm-selftest.log
 fi
 
