@@ -587,6 +587,15 @@ def main():
         # handshake happens lazily in the per-connection thread, not in the accept loop
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
         scheme = "https"
+
+        def reload_cert(*_):
+            # new connections pick up the reloaded chain; used by the ACME renewal hook
+            try:
+                ctx.load_cert_chain(cfg.tls_cert, cfg.tls_key)
+                log("SIGHUP: reloaded TLS certificate")
+            except Exception as e:
+                log(f"SIGHUP: TLS reload failed, keeping old cert: {e}")
+        signal.signal(signal.SIGHUP, reload_cert)
     else:
         log("WARNING: TLS disabled - tokens and private keys travel in cleartext")
     signal.signal(signal.SIGTERM, lambda *a: (log("SIGTERM, exiting (VMs keep running)"), os._exit(0)))

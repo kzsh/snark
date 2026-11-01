@@ -11,6 +11,7 @@ SupplementaryGroups=kvm
 Environment=MICROVM_CONF=/etc/microvm/microvm.conf
 Environment=TMPDIR=/var/lib/microvm/tmp
 ExecStart=/usr/bin/python3 -u /opt/microvm/service/fcvmd.py
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2
 # VMs are children of the daemon; keep them alive across daemon restarts/upgrades.
