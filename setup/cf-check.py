@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Check the Cloudflare token in /etc/microvm/cloudflare.ini (never prints the token).
+usage: sudo setup/cf-check.py [zone]   (default zone: example.com)"""
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+
+ZONE = sys.argv[1] if len(sys.argv) > 1 else "example.com"
+PATH = "/etc/microvm/cloudflare.ini"
+
+
+def get(token, url):
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return json.load(e)
+        except Exception:
+            return {"success": False, "errors": [{"message": f"HTTP {e.code}"}]}
+
+
+try:
+    text = open(PATH).read()
+except PermissionError:
+    sys.exit(f"cannot read {PATH}: run with sudo")
+m = re.search(r"^\s*dns_cloudflare_api_token\s*=\s*(\S+)", text, re.M)
+if not m:
+    sys.exit(f"{PATH}: no line of the form 'dns_cloudflare_api_token = <token>'")
+token = m.group(1)
+print(f"token found ({len(token)} chars)")
+
+v = get(token, "https://api.cloudflare.com/client/v4/user/tokens/verify")
+print("token status:", (v.get("result") or {}).get("status"), "| errors:", v.get("errors") or "none")
+
+z = get(token, f"https://api.cloudflare.com/client/v4/zones?name={ZONE}")
+zones = [x["name"] for x in z.get("result") or []]
+print(f"zone lookup {ZONE}: success={z.get('success')} zones={zones} errors={z.get('errors') or 'none'}")
+if ZONE in zones:
+    zid = z["result"][0]["id"]
+    d = get(token, f"https://api.cloudflare.com/client/v4/zones/{zid}/dns_records?per_page=1")
+    print(f"dns records readable: {d.get('success')} | errors: {d.get('errors') or 'none'}")
+    print("\nOK: token can manage DNS for", ZONE, "- re-run the installer.")
+else:
+    print(f"\nPROBLEM: token cannot see zone {ZONE}. In the Cloudflare dashboard, edit the token:\n"
+          f"  Permissions: Zone -> DNS -> Edit\n  Zone Resources: Include -> Specific zone -> {ZONE}")
