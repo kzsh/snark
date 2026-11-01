@@ -20,6 +20,7 @@ install -m 0644 "$SRC"/scripts/vm-lib.sh /opt/microvm/scripts/
 install -m 0755 "$SRC"/service/fcvmd.py /opt/microvm/service/
 install -m 0644 "$SRC"/guest/* /opt/microvm/guest/
 install -m 0755 "$SRC"/setup/*.sh /opt/microvm/setup/
+install -m 0755 "$SRC"/setup/cf-dns-upsert.py /opt/microvm/setup/
 install -m 0644 "$SRC"/setup/jail-common.sh /opt/microvm/setup/
 install -m 0755 "$SRC"/client/fcvm /opt/microvm/client/
 if [ -x "$SRC/bin/firecracker" ] && "$SRC/bin/firecracker" --version | grep -q "${FC_VERSION#v}"; then

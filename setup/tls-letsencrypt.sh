@@ -9,36 +9,15 @@ set -euo pipefail
 CF=${CLOUDFLARE_CREDENTIALS:-/etc/microvm/cloudflare.ini}
 [ -f "$CF" ] || { echo "missing $CF (dns_cloudflare_api_token = ...)" >&2; exit 1; }
 chown root:root "$CF"; chmod 0600 "$CF"
-TOKEN=$(sed -n 's/^[[:space:]]*dns_cloudflare_api_token[[:space:]]*=[[:space:]]*//p' "$CF" | tr -d '[:space:]')
-[ -n "$TOKEN" ] || { echo "$CF has no dns_cloudflare_api_token" >&2; exit 1; }
+grep -q '^[[:space:]]*dns_cloudflare_api_token[[:space:]]*=' "$CF" || { echo "$CF has no dns_cloudflare_api_token line" >&2; exit 1; }
 
 if ! command -v certbot >/dev/null || ! python3 -c 'import certbot_dns_cloudflare' 2>/dev/null; then
     echo "installing certbot + cloudflare plugin"
     DEBIAN_FRONTEND=noninteractive apt-get install -y -q certbot python3-certbot-dns-cloudflare >/dev/null
 fi
 
-cfapi() { curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' "$@"; }
-
 if [ -n "${DNS_RECORD_IP:-}" ]; then
-    # find the zone: try the longest suffix of ACME_DOMAIN that is a zone the token can see
-    zone_id=""; d=$ACME_DOMAIN
-    while [ -z "$zone_id" ] && [[ "$d" == *.* ]]; do
-        zone_id=$(cfapi "https://api.cloudflare.com/client/v4/zones?name=$d" | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(r[0]["id"] if r else "")')
-        [ -n "$zone_id" ] || d=${d#*.}
-    done
-    [ -n "$zone_id" ] || { echo "no Cloudflare zone found for $ACME_DOMAIN with this token" >&2; exit 1; }
-    rec=$(cfapi "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records?type=A&name=$ACME_DOMAIN" |
-          python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(r[0]["id"]+" "+r[0]["content"] if r else "")')
-    body=$(printf '{"type":"A","name":"%s","content":"%s","ttl":300,"proxied":false,"comment":"microvm-host"}' "$ACME_DOMAIN" "$DNS_RECORD_IP")
-    if [ -z "$rec" ]; then
-        cfapi -X POST -d "$body" "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records" >/dev/null
-        echo "created DNS A $ACME_DOMAIN -> $DNS_RECORD_IP (zone $d)"
-    elif [ "${rec#* }" != "$DNS_RECORD_IP" ]; then
-        cfapi -X PUT -d "$body" "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records/${rec%% *}" >/dev/null
-        echo "updated DNS A $ACME_DOMAIN -> $DNS_RECORD_IP (was ${rec#* })"
-    else
-        echo "DNS A $ACME_DOMAIN -> $DNS_RECORD_IP already set"
-    fi
+    "$(dirname "$0")/cf-dns-upsert.py" "$CF" "$ACME_DOMAIN" "$DNS_RECORD_IP"
 fi
 
 args=(certonly --non-interactive --agree-tos -m "$ACME_EMAIL"
