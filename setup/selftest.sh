@@ -28,6 +28,21 @@ host=$(jq -r .credentials.host <<<"$r"); port=$(jq -r .credentials.port <<<"$r")
 target=$(getent ahostsv4 "$host" | awk '{print $1; exit}'); target=${target:-${DNS_RECORD_IP:-$host}}
 S=(ssh -i "$W/key" -o UserKnownHostsFile="$W/kh" -o StrictHostKeyChecking=yes -o HostKeyAlias="[$host]:$port" -o BatchMode=yes -o ConnectTimeout=10 -p "$port" "$user@$target")
 
+if [ "${USE_JAILER:-0}" = 1 ]; then
+    slot=$(jq -r .vm.slot <<<"$r"); want_uid=$((JAIL_UID_BASE + slot))
+    pid=$(systemctl show -p MainPID --value "microvm@$id.service" 2>/dev/null || echo 0)
+    if [ "${pid:-0}" -gt 0 ] && [ -r "/proc/$pid/status" ]; then
+        puid=$(awk '/^Uid:/{print $2}' "/proc/$pid/status"); proot=$(readlink "/proc/$pid/root")
+        pexe=$(readlink "/proc/$pid/exe"); towner=$(cat "/sys/class/net/fctap$slot/owner")
+        seccomp=$(awk '/^Seccomp:/{print $2}' "/proc/$pid/status")
+        jroot=$(ls "/proc/$pid/root/" 2>/dev/null | tr '\n' ' ')
+        [ "$puid" = "$want_uid" ] && [ -e "/proc/$pid/root/vm.json" ] && [ ! -e "/proc/$pid/root/etc" ] && [ "$towner" = "$want_uid" ] \
+            && ok "jailed: firecracker pid $pid uid $puid, sees only [ $jroot], tap fctap$slot owner $towner, seccomp mode $seccomp" \
+            || bad "jail check: uid=$puid (want $want_uid) root=$proot view=[ $jroot] exe=$pexe tap_owner=$towner"
+    else
+        bad "jailer mode but microvm@$id.service has no running main pid (as non-root this check needs sudo)"
+    fi
+fi
 hk=$(jq -r '.credentials.host_keys|map(split(" ")[0])|join(",")' <<<"$r")
 [ "$hk" = ssh-ed25519 ] && ok "guest offers only an Ed25519 host key" || bad "guest host keys: $hk"
 kex=$(ssh -v "${S[@]:1}" true 2>&1 | sed -n 's/.*kex: algorithm: //p' | head -1)

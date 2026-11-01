@@ -5,11 +5,12 @@ keypair per VM, installs it in the guest, and hands the credentials back to the 
 Boot to ssh-ready takes about 6 s.
 
 ```
-client ──HTTPS + Bearer token──▶ fcvmd (python, user "microvm")
+client ──HTTPS + Bearer token──▶ fcvmd (python, user "microvm", unprivileged)
                                    │ runs scripts/vm-{create,start,stop,destroy}.sh
+                                   │ systemctl start microvm@<id>   (allowed by a narrow polkit rule)
                                    ▼
-                       firecracker ×N (KVM, user "microvm")
-                                   │ tap fctapN on bridge fcbr0 (172.30.0.0/24, NAT egress)
+            systemd unit microvm@<id> ─▶ jailer (root) ─▶ firecracker (uid 900000+slot, chroot, seccomp)
+                                   │ tap fctapN (owned by that uid only) on bridge fcbr0, NAT egress
 host:22000+N ──DNAT──▶ 172.30.0.(10+N):22
 ```
 
@@ -30,6 +31,7 @@ So this repo is small and purpose-built, modelled on fly.io Machines:
 |---|---|
 | `setup/install.sh` | one-time root install (user, files, token, TLS, systemd, ufw, self-test) |
 | `setup/tls-letsencrypt.sh`, `tls-deploy-hook.sh` | root: ACME DNS-01 (Cloudflare) issuance, renewal install and hot reload |
+| `setup/jail-{run,stop,clean}.sh`, `systemd/microvm@.service`, `polkit/50-microvm.rules` | root side of the per-VM jailer units |
 | `setup/net-up.sh` / `net-down.sh` | root: bridge, tap pool owned by `microvm`, NAT/DNAT, isolation |
 | `scripts/build-image.sh` | **unprivileged**: Debian genericcloud image to Firecracker rootfs (debugfs, no mounts) |
 | `scripts/vm-*.sh` | per-VM create/start/stop/destroy (unprivileged) |

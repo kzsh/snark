@@ -82,6 +82,7 @@ if grep -Ei 'error|not found|cannot|failed' "$WORK/debugfs.log" | grep -v '^debu
 fi
 e2fsck -fy "$WORK/rootfs.ext4" >/dev/null || [ $? -le 1 ]
 
+chmod 0644 "$WORK/vmlinux" "$WORK/rootfs.ext4"   # public artifacts; kernel is hard-linked into VM jails
 mv "$WORK/vmlinux" "$OUT/vmlinux.new" && mv "$OUT/vmlinux.new" "$OUT/vmlinux"
 mv "$WORK/rootfs.ext4" "$OUT/rootfs.ext4.new" && mv "$OUT/rootfs.ext4.new" "$OUT/rootfs.ext4"
 date -u +%FT%TZ > "$OUT/built-at"

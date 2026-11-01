@@ -7,12 +7,19 @@ load_vm "$1"
 IMG_DIR="$STATE_DIR/images/$IMAGE"
 [ -f "$IMG_DIR/rootfs.ext4" ] && [ -f "$IMG_DIR/vmlinux" ] || die "image $IMAGE not built ($IMG_DIR)"
 
+if [ "$USE_JAILER" = 1 ]; then
+    mkdir -p "$RUN_DIR/run"
+    chmod 0750 "$JAIL_DIR" "$RUN_DIR" "$RUN_DIR/run"
+fi
+
 log "copying rootfs from $IMAGE"
-cp --sparse=always "$IMG_DIR/rootfs.ext4" "$VM_DIR/rootfs.ext4"
-base=$(stat -c %s "$VM_DIR/rootfs.ext4")
+cp --sparse=always "$IMG_DIR/rootfs.ext4" "$RUN_DIR/rootfs.ext4"
+chmod 0600 "$RUN_DIR/rootfs.ext4"
+base=$(stat -c %s "$RUN_DIR/rootfs.ext4")
 want=$((DISK_GIB * 1024 * 1024 * 1024))
-[ "$want" -gt "$base" ] && truncate -s "$want" "$VM_DIR/rootfs.ext4"   # guest grows fs on boot
-ln -f "$IMG_DIR/vmlinux" "$VM_DIR/vmlinux" 2>/dev/null || cp "$IMG_DIR/vmlinux" "$VM_DIR/vmlinux"
+[ "$want" -gt "$base" ] && truncate -s "$want" "$RUN_DIR/rootfs.ext4"   # guest grows fs on boot
+# kernel is public; hard link (world-readable) instead of copying 40+ MB per VM
+ln -f "$IMG_DIR/vmlinux" "$RUN_DIR/vmlinux" 2>/dev/null || cp "$IMG_DIR/vmlinux" "$RUN_DIR/vmlinux"
 
 log "generating ssh credentials (ed25519)"
 rm -f "$VM_DIR/id_ed25519" "$VM_DIR/id_ed25519.pub"
@@ -28,14 +35,25 @@ if [ -n "${SLOT:-}" ]; then
     NET=$(printf '"network-interfaces": [{"iface_id": "eth0", "guest_mac": "%s", "host_dev_name": "%s"}],' "$GUEST_MAC" "$TAP")
 fi
 
-cat > "$VM_DIR/vm.json" <<EOF
+cat > "$RUN_DIR/vm.json" <<EOF
 {
-  "boot-source": {"kernel_image_path": "$VM_DIR/vmlinux", "boot_args": "$ARGS"},
-  "drives": [{"drive_id": "rootfs", "path_on_host": "$VM_DIR/rootfs.ext4", "is_root_device": true, "is_read_only": false}],
+  "boot-source": {"kernel_image_path": "$IN_JAIL/vmlinux", "boot_args": "$ARGS"},
+  "drives": [{"drive_id": "rootfs", "path_on_host": "$IN_JAIL/rootfs.ext4", "is_root_device": true, "is_read_only": false}],
   "machine-config": {"vcpu_count": $VCPUS, "mem_size_mib": $MEM_MIB, "smt": false},
   $NET
   "entropy": {}
 }
 EOF
+chmod 0600 "$RUN_DIR/vm.json"
+
+if [ "$USE_JAILER" = 1 ]; then
+    # Grant exactly what the jailed per-VM uid needs. The jailer chowns the chroot root to that uid,
+    # so also keep an explicit ACL for ourselves to be able to clean up afterwards.
+    me=$(id -un)
+    setfacl -m "u:$VM_UID:rx,u:$me:rwx" "$RUN_DIR"
+    setfacl -m "u:$VM_UID:rwx" "$RUN_DIR/run"
+    setfacl -m "u:$VM_UID:rw" "$RUN_DIR/rootfs.ext4"
+    setfacl -m "u:$VM_UID:r" "$RUN_DIR/vm.json"
+fi
 
 exec "$(dirname "$0")/vm-start.sh" "$VM_DIR"

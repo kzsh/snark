@@ -1,7 +1,7 @@
 [Unit]
 Description=fcvmd - Firecracker Debian microVM provisioning API
 Wants=microvm-net.service network-online.target
-After=microvm-net.service network-online.target
+After=microvm-net.service network-online.target dbus.service polkit.service
 
 [Service]
 Type=simple

@@ -14,20 +14,24 @@ usermod -aG kvm microvm
 
 say "files -> /opt/microvm"
 install -d -m 0755 /opt/microvm/{bin,scripts,service,guest,setup,client}
+command -v setfacl >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q acl >/dev/null
 install -m 0755 "$SRC"/scripts/*.sh /opt/microvm/scripts/
 install -m 0644 "$SRC"/scripts/vm-lib.sh /opt/microvm/scripts/
 install -m 0755 "$SRC"/service/fcvmd.py /opt/microvm/service/
 install -m 0644 "$SRC"/guest/* /opt/microvm/guest/
 install -m 0755 "$SRC"/setup/*.sh /opt/microvm/setup/
+install -m 0644 "$SRC"/setup/jail-common.sh /opt/microvm/setup/
 install -m 0755 "$SRC"/client/fcvm /opt/microvm/client/
 if [ -x "$SRC/bin/firecracker" ] && "$SRC/bin/firecracker" --version | grep -q "${FC_VERSION#v}"; then
     install -m 0755 "$SRC/bin/firecracker" /opt/microvm/bin/firecracker
+    install -m 0755 "$SRC/bin/jailer" /opt/microvm/bin/jailer
 else
     say "downloading firecracker $FC_VERSION"
     t=$(mktemp -d)
     curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/$FC_VERSION/firecracker-$FC_VERSION-x86_64.tgz" | tar -xz -C "$t"
     (cd "$t/release-$FC_VERSION-x86_64" && sha256sum -c --ignore-missing SHA256SUMS >/dev/null)
     install -m 0755 "$t/release-$FC_VERSION-x86_64/firecracker-$FC_VERSION-x86_64" /opt/microvm/bin/firecracker
+    install -m 0755 "$t/release-$FC_VERSION-x86_64/jailer-$FC_VERSION-x86_64" /opt/microvm/bin/jailer
     rm -rf "$t"
 fi
 /opt/microvm/bin/firecracker --version | head -1
@@ -40,6 +44,16 @@ if [ ! -f /etc/microvm/microvm.conf ]; then
     echo "created /etc/microvm/microvm.conf (EXTERNAL_HOST=$EXT)"
 else
     echo "keeping existing /etc/microvm/microvm.conf"
+    # add settings introduced since it was created (defaults from the repo), never touching existing keys
+    added=""
+    while IFS= read -r line; do
+        key=${line%%=*}
+        grep -q "^$key=" /etc/microvm/microvm.conf || added+="$line"$'\n'
+    done < <(grep -E '^[A-Z_]+=' "$SRC/config/microvm.conf")
+    if [ -n "$added" ]; then
+        printf '\n# --- added by install.sh %s (new settings, repo defaults) ---\n%s' "$(date -u +%F)" "$added" >> /etc/microvm/microvm.conf
+        echo "added new settings: $(echo -n "$added" | cut -d= -f1 | tr '\n' ' ')"
+    fi
 fi
 . /etc/microvm/microvm.conf
 if [ ! -s "$TOKEN_FILE" ]; then
@@ -70,7 +84,8 @@ if [ "${TLS_MODE:-selfsigned}" = letsencrypt ]; then
 fi
 
 say "state -> $STATE_DIR"
-install -d -m 0750 -o microvm -g microvm "$STATE_DIR" "$STATE_DIR/vms" "$STATE_DIR/images" "$STATE_DIR/tmp"
+install -d -m 0750 -o microvm -g microvm "$STATE_DIR" "$STATE_DIR/vms" "$STATE_DIR/images" "$STATE_DIR/tmp" \
+    "$STATE_DIR/jail" "$STATE_DIR/jail/firecracker"
 IMG="$STATE_DIR/images/$DEFAULT_IMAGE"
 SRCIMG="$SRC/build/images/$DEFAULT_IMAGE"
 if [ ! -f "$IMG/rootfs.ext4" ] || { [ -f "$SRCIMG/built-at" ] && ! cmp -s "$SRCIMG/built-at" "$IMG/built-at"; }; then
@@ -88,6 +103,11 @@ fi
 
 say "systemd units"
 install -m 0644 "$SRC"/systemd/microvm-net.service "$SRC"/systemd/fcvmd.service /etc/systemd/system/
+sed "s#/var/lib/microvm#$STATE_DIR#g" "$SRC/systemd/microvm@.service" > /etc/systemd/system/microvm@.service
+sed -i "s#^ExecStop=\(.*\)#Environment=STOP_GRACE_SECONDS=${STOP_GRACE_SECONDS:-15}\nExecStop=\1#" /etc/systemd/system/microvm@.service
+install -d -m 0755 /etc/polkit-1/rules.d
+install -m 0644 "$SRC/polkit/50-microvm.rules" /etc/polkit-1/rules.d/50-microvm.rules
+systemctl try-reload-or-restart polkit.service 2>/dev/null || true
 systemctl daemon-reload
 systemctl enable microvm-net.service fcvmd.service >/dev/null 2>&1
 systemctl restart microvm-net.service

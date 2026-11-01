@@ -218,8 +218,9 @@ class Manager:
                 log(f"skipping {vid}: {e}")
                 continue
             self.vms[vid] = vm
+        alive_set = self.alive_set()
         for vm in list(self.vms.values()):
-            alive = self.pid_alive(vm["id"])
+            alive = vm["id"] in alive_set
             st = vm["status"]
             if st == "deleting":
                 self.submit(self._delete, vm)
@@ -236,7 +237,24 @@ class Manager:
         log(f"loaded {len(self.vms)} vm(s)")
 
     # ---------- helpers ----------
+    def alive_set(self):
+        """ids of VMs whose firecracker is running (one systemctl call in jailer mode)."""
+        if self.cfg.use_jailer:
+            try:
+                out = subprocess.run(["systemctl", "list-units", "--plain", "--no-legend", "--no-pager",
+                                      "--state=active,activating,deactivating", "microvm@vm-*.service"],
+                                     capture_output=True, text=True, timeout=20).stdout
+            except Exception as e:
+                log(f"alive_set: systemctl failed: {e}")
+                return {vid for vid, v in self.vms.items() if v["status"] == "running"}  # assume unchanged
+            return {m.group(1) for m in re.finditer(r"^microvm@(vm-[0-9a-f]{10})\.service", out, re.M)}
+        with self.lock:
+            ids = list(self.vms)
+        return {vid for vid in ids if self.pid_alive(vid)}
+
     def pid_alive(self, vid):
+        if self.cfg.use_jailer:
+            return subprocess.run(["systemctl", "is-active", "--quiet", f"microvm@{vid}.service"]).returncode == 0
         try:
             with open(os.path.join(self.vm_dir(vid), "firecracker.pid")) as f:
                 pid = int(f.read().strip())
@@ -246,6 +264,12 @@ class Manager:
             return False
 
     def kill_fc(self, vid):
+        if self.cfg.use_jailer:
+            unit = f"microvm@{vid}.service"
+            for cmd in (["systemctl", "kill", "--signal=SIGKILL", unit], ["systemctl", "stop", unit],
+                        ["systemctl", "reset-failed", unit]):
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            return
         try:
             with open(os.path.join(self.vm_dir(vid), "firecracker.pid")) as f:
                 pid = int(f.read().strip())

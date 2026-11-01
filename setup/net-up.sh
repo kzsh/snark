@@ -15,9 +15,22 @@ ip link show "$BRIDGE" >/dev/null 2>&1 || ip link add "$BRIDGE" type bridge
 ip addr replace "$GATEWAY_IP/24" dev "$BRIDGE"
 ip link set "$BRIDGE" up
 sysctl -qw "net.ipv6.conf.$BRIDGE.disable_ipv6=1" || true
+SVC_UID=$(id -u "$SVC_USER")
 for ((i = 0; i < SLOT_COUNT; i++)); do
     t="fctap$i"
-    ip link show "$t" >/dev/null 2>&1 || ip tuntap add dev "$t" mode tap user "$SVC_USER" group "$SVC_USER"
+    # jailer mode: only that slot's jailed uid may open the tap; otherwise the service user
+    if [ "${USE_JAILER:-0}" = 1 ]; then owner=$((JAIL_UID_BASE + i)); else owner=$SVC_UID; fi
+    if ip link show "$t" >/dev/null 2>&1; then
+        cur="$(cat "/sys/class/net/$t/owner" 2>/dev/null):$(cat "/sys/class/net/$t/group" 2>/dev/null)"
+        if [ "$cur" != "$owner:-1" ]; then
+            if ip link show "$t" | grep -q NO-CARRIER; then
+                ip link del "$t"          # wrong owner and unused: recreate below
+            else
+                echo "WARNING: $t is in use with owner $cur (want $owner); leaving it" >&2
+            fi
+        fi
+    fi
+    ip link show "$t" >/dev/null 2>&1 || ip tuntap add dev "$t" mode tap user "$owner"
     ip link set "$t" master "$BRIDGE"
     bridge link set dev "$t" isolated on       # no guest<->guest L2 traffic
     ip link set "$t" up

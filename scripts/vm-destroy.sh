@@ -3,5 +3,9 @@
 . "$(dirname "$0")/vm-lib.sh"
 load_vm "$1"
 "$(dirname "$0")/vm-stop.sh" "$VM_DIR" 0
-case "$VM_DIR" in "$STATE_DIR"/vms/*|*/build/vms/*) rm -rf --one-file-system "$VM_DIR" ;; *) die "refusing to delete $VM_DIR" ;; esac
+case "$VM_DIR" in "$STATE_DIR"/vms/*|*/build/vms/*) ;; *) die "refusing to delete $VM_DIR" ;; esac
+if [ "$USE_JAILER" = 1 ] && [ -d "$JAIL_DIR" ]; then
+    rm -rf --one-file-system "$JAIL_DIR" || die "could not fully remove $JAIL_DIR"
+fi
+rm -rf --one-file-system "$VM_DIR"
 log "destroyed"
