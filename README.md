@@ -29,6 +29,7 @@ So this repo is small and purpose-built, modelled on fly.io Machines:
 | path | what |
 |---|---|
 | `setup/install.sh` | one-time root install (user, files, token, TLS, systemd, ufw, self-test) |
+| `setup/tls-letsencrypt.sh`, `tls-deploy-hook.sh` | root: ACME DNS-01 (Cloudflare) issuance, renewal install and hot reload |
 | `setup/net-up.sh` / `net-down.sh` | root: bridge, tap pool owned by `microvm`, NAT/DNAT, isolation |
 | `scripts/build-image.sh` | **unprivileged**: Debian genericcloud image to Firecracker rootfs (debugfs, no mounts) |
 | `scripts/vm-*.sh` | per-VM create/start/stop/destroy (unprivileged) |
@@ -48,13 +49,38 @@ Installed paths:
 sudo ./setup/install.sh          # runs an end-to-end self-test at the end
 sudo cat /etc/microvm/api-token  # the expected "Authorization: Bearer <token>"
 ```
+### Publicly trusted TLS (Let's Encrypt, no client cert distribution)
+This uses DNS-01 via Cloudflare, so no inbound port 80 is needed. The name may point at a LAN IP.
+
+1. Create a Cloudflare API token with **Zone → DNS → Edit** on the zone.
+2. Put it in a root-only file:
+   ```
+   sudo install -m 600 /dev/null /etc/microvm/cloudflare.ini
+   echo 'dns_cloudflare_api_token = <token>' | sudo tee /etc/microvm/cloudflare.ini >/dev/null
+   ```
+3. Edit `/etc/microvm/microvm.conf`:
+   ```
+   TLS_MODE=letsencrypt
+   ACME_DOMAIN=snark.example.com
+   ACME_EMAIL=admin@example.com
+   EXTERNAL_HOST=snark.example.com
+   DNS_RECORD_IP=192.0.2.10       # optional: setup creates/updates the A record (DNS-only)
+   ```
+4. Re-run `sudo ./setup/install.sh`.
+
+The result:
+* an ECDSA P-384 certificate with an ECDSA chain;
+* auto-renewal via `certbot.timer`;
+* the renewal hook hot-reloads fcvmd (`systemctl reload fcvmd`), so VMs are untouched.
+
 Rotate the token with `openssl rand -hex 32 | sudo tee /etc/microvm/api-token && sudo systemctl restart fcvmd`.
 
 ## API
 Every `/v1` route needs the header `Authorization: Bearer <token>`.
 
-The TLS cert is self-signed. Give clients `/etc/microvm/tls/cert.pem` (`curl --cacert`), or put a real
-cert or reverse proxy in front.
+TLS uses TLS 1.3 with X25519 key exchange and an ECDSA P-384 certificate:
+* `TLS_MODE=selfsigned`: give clients `/etc/microvm/tls/cert.pem` (`curl --cacert`).
+* `TLS_MODE=letsencrypt`: clients need nothing extra.
 
 | method | path | notes |
 |---|---|---|
@@ -127,6 +153,12 @@ fcvm delete vm-xxxx
 * Uninstall: `systemctl disable --now fcvmd microvm-net && /opt/microvm/setup/net-down.sh`.
 
 ## Security notes
+* All keys are elliptic curve:
+  * per-VM client keys are Ed25519;
+  * each guest's SSH host key is Ed25519 only, generated in the guest at first boot;
+  * the TLS key is ECDSA P-384.
+* Guest sshd accepts only Ed25519 keys and Curve25519 key exchange, preferring the post-quantum hybrids
+  `mlkem768x25519` and `sntrup761x25519`. Ciphers are AEAD only.
 * Firecracker runs unprivileged, with its built-in seccomp filters, as user `microvm`. It doesn't use the
   jailer (chroot plus per-VM uid). Add the jailer if you'll host mutually hostile tenants.
 * Private keys live in `/var/lib/microvm/vms/<id>/` (mode 0600, dir 0700). They can be re-fetched

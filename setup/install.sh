@@ -47,25 +47,35 @@ if [ ! -s "$TOKEN_FILE" ]; then
     echo "generated API token"
 fi
 chown root:microvm "$TOKEN_FILE"; chmod 0640 "$TOKEN_FILE"
+if [ -s "$TLS_KEY" ] && ! openssl pkey -in "$TLS_KEY" -noout -text 2>/dev/null | grep -q 'NIST CURVE: P-384'; then
+    echo "existing TLS key is not ECDSA P-384 - regenerating (clients must re-fetch cert.pem)"
+    mv -f "$TLS_KEY" "$TLS_KEY.old"; mv -f "$TLS_CERT" "$TLS_CERT.old" 2>/dev/null || true
+fi
+install -d -m 0755 "$(dirname "$TLS_KEY")"
 if [ ! -s "$TLS_KEY" ]; then
-    install -d -m 0750 -g microvm "$(dirname "$TLS_KEY")"
     SAN="DNS:localhost,DNS:$(hostname),IP:127.0.0.1"
     for a in $(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1) $EXTERNAL_HOST; do
         case ",$SAN," in *",IP:$a,"*) ;; *) SAN="$SAN,IP:$a" ;; esac
     done
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -sha384 -nodes -days 3650 \
         -subj "/CN=fcvmd $(hostname)" -addext "subjectAltName=$SAN" \
         -keyout "$TLS_KEY" -out "$TLS_CERT" 2>/dev/null
-    echo "generated self-signed TLS cert ($SAN)"
+    echo "generated self-signed ECDSA P-384 TLS cert ($SAN)"
 fi
 chown root:microvm "$TLS_KEY" "$TLS_CERT"; chmod 0640 "$TLS_KEY"; chmod 0644 "$TLS_CERT"
+if [ "${TLS_MODE:-selfsigned}" = letsencrypt ]; then
+    say "Let's Encrypt certificate for $ACME_DOMAIN (DNS-01 via Cloudflare)"
+    /opt/microvm/setup/tls-letsencrypt.sh
+    [ "$EXTERNAL_HOST" = "$ACME_DOMAIN" ] || echo "NOTE: EXTERNAL_HOST=$EXTERNAL_HOST; set it to $ACME_DOMAIN so clients connect by name"
+fi
 
 say "state -> $STATE_DIR"
 install -d -m 0750 -o microvm -g microvm "$STATE_DIR" "$STATE_DIR/vms" "$STATE_DIR/images" "$STATE_DIR/tmp"
 IMG="$STATE_DIR/images/$DEFAULT_IMAGE"
-if [ ! -f "$IMG/rootfs.ext4" ]; then
-    if [ -f "$SRC/build/images/$DEFAULT_IMAGE/rootfs.ext4" ]; then
-        echo "copying prebuilt $DEFAULT_IMAGE image"
+SRCIMG="$SRC/build/images/$DEFAULT_IMAGE"
+if [ ! -f "$IMG/rootfs.ext4" ] || { [ -f "$SRCIMG/built-at" ] && ! cmp -s "$SRCIMG/built-at" "$IMG/built-at"; }; then
+    if [ -f "$SRCIMG/rootfs.ext4" ]; then
+        echo "installing prebuilt $DEFAULT_IMAGE image (built $(cat "$SRCIMG/built-at")); existing VMs keep their own disks"
         install -d -o microvm -g microvm "$IMG"
         cp --sparse=always "$SRC/build/images/$DEFAULT_IMAGE/"{rootfs.ext4,vmlinux,built-at} "$IMG/"
         chown -R microvm:microvm "$IMG"
@@ -99,12 +109,17 @@ if [ $SELFTEST = 1 ]; then
 fi
 
 FP=$(openssl x509 -in "$TLS_CERT" -noout -fingerprint -sha256 | cut -d= -f2)
+if [ "${TLS_MODE:-selfsigned}" = letsencrypt ]; then
+    TLSMSG="Let's Encrypt ($(openssl x509 -in "$TLS_CERT" -noout -issuer | sed 's/.*CN *= *//'), auto-renewing) - clients need nothing extra"
+else
+    TLSMSG="self-signed P-384: $TLS_CERT  (give to clients; sha256 $FP)"
+fi
 cat <<EOF
 
 ==> done
 API:           https://$EXTERNAL_HOST:$API_PORT
 Token:         sudo cat $TOKEN_FILE      (send as: Authorization: Bearer <token>)
-TLS cert:      $TLS_CERT  (give to clients; sha256 $FP)
+TLS:           $TLSMSG
 Client CLI:    /opt/microvm/client/fcvm
 VM ssh ports:  $SSH_PORT_BASE-$((SSH_PORT_BASE + SLOT_COUNT - 1)) on $EXTERNAL_HOST
 EOF
