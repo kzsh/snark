@@ -1,0 +1,13 @@
+[Unit]
+Description=microvm-host readiness signal (reports ssh host keys on serial console)
+After=ssh.service fcvm-init.service systemd-networkd.service
+Wants=ssh.service
+ConditionKernelCommandLine=fcvm.user
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for f in /etc/ssh/ssh_host_*_key.pub; do echo "FCVM-HOSTKEY $(cat $f)"; done > /dev/ttyS0; echo FCVM-READY > /dev/ttyS0'
+
+[Install]
+WantedBy=multi-user.target
