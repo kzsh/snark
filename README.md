@@ -37,7 +37,8 @@ So this repo is small and purpose-built, modelled on fly.io Machines:
 | `scripts/vm-*.sh` | per-VM create/start/stop/destroy (unprivileged) |
 | `guest/` | `fcvm-init` (sets IP, user, authorized_keys and host keys from kernel cmdline `fcvm.*`), readiness unit |
 | `service/fcvmd.py` | the API daemon (stdlib only) |
-| `client/fcvm` | client CLI (bash, curl, jq) |
+| `client-rs/` | Rust clients: `fcvm-core` (lib), `fcvm` (CLI), `fcvm-tui` (dashboard); `build-dist.sh` |
+| `client/install.sh`, `client/fcvm.sh` | served client installer; legacy bash client |
 
 Installed paths:
 * code: `/opt/microvm`
@@ -95,7 +96,7 @@ TLS uses TLS 1.3 with X25519 key exchange and an ECDSA P-384 certificate:
 | POST | `/v1/vms/{id}/stop` or `/start` | VM keeps its disk, credentials and ssh port |
 | DELETE | `/v1/vms/{id}` | kill and delete everything (also works mid-provisioning) |
 | GET | `/v1/images`, `/healthz` | `/healthz` needs no auth |
-| GET | `/fcvm`, `/fcvm.sha256` | client script and checksum (no auth) |
+| GET | `/install.sh`, `/dl/...`, `/fcvm.sh` | client installer, binaries, legacy bash client (no auth) |
 
 The create body is optional:
 
@@ -122,26 +123,44 @@ A credentials response looks like:
 `known_hosts` contains the guest's own host keys. The guest reports them over the serial console at
 first boot, so clients can use `StrictHostKeyChecking=yes` without trust-on-first-use.
 
-### Client install (on any machine)
-The server publishes its own client at `/fcvm`, with no auth needed because it holds no secrets.
-Downloaded copies default to that server's URL, so clients only need the token:
-```
-mkdir -p ~/.local/bin ~/.config/fcvm
-curl -fsSL https://snark.example.com:8443/fcvm -o ~/.local/bin/fcvm && chmod +x ~/.local/bin/fcvm
-curl -fsSL https://snark.example.com:8443/fcvm.sha256       # optional: compare with `sha256sum ~/.local/bin/fcvm`
-(umask 077; echo '<token>' > ~/.config/fcvm/token)    # or: export FCVM_TOKEN=<token>
-fcvm create
-```
-The client needs `bash`, `curl`, `jq` and `ssh`.
+### Clients: `fcvm` (CLI) and `fcvm-tui` (live dashboard)
+Rust, in `client-rs/`, as a workspace of three crates:
 
-### Examples
+| crate | binary | what |
+|---|---|---|
+| `fcvm-core` | (lib) | config resolution, HTTPS client (rustls + Mozilla roots, `--cacert`/`--insecure`), API types, credential cache, `ssh_config` generation |
+| `fcvm-cli` | `fcvm` | `create`, `ls`, `status --wait`, `creds`, `ssh`, `ssh-config`, `console`, `start`, `stop`, `rm`, `images`, `login`, `config`; `--json` everywhere |
+| `fcvm-tui` | `fcvm-tui` | auto-refreshing VM/job table with states (1s while anything is busy); create form, delete, start/stop, console viewer; Enter = ssh |
+
+Install on a client (Linux x86_64/aarch64 static, macOS arm64/x86_64). The server publishes them
+without auth; downloaded binaries already know the server URL:
+```
+curl -fsSL https://snark.example.com:8443/install.sh | sh     # -> ~/.local/bin/{fcvm,fcvm-tui}, verifies sha256
+fcvm login                                              # paste token -> ~/.config/fcvm/token (0600)
+fcvm create --name web            # waits, caches creds in ~/.local/share/fcvm/vms/<id>/
+fcvm ssh web                      # by name or id; multiplexed; strict host-key checking
+fcvm ssh web uname -a             # remote command
+fcvm ssh web -L 8080:localhost:80 # ssh options
+fcvm-tui                          # dashboard
+```
+For plain `ssh`, `scp` and `rsync`, add `Include ~/.local/share/fcvm/ssh_config` to `~/.ssh/config`.
+Then `ssh web` and `rsync -a dir/ web:` work.
+
+Other endpoints:
+* `GET /dl` lists platforms and checksums.
+* `GET /dl/<platform>/<fcvm|fcvm-tui>[.sha256]` serves one binary or its checksum.
+* `GET /fcvm.sh` is the legacy bash client, a fallback for other platforms.
+
+Server-side builds need rustup, zig and cargo-zigbuild (all user-local), then `client-rs/build-dist.sh`,
+then `setup/install.sh`.
+
+### Examples### Examples
 ```
 curl --cacert cert.pem -H "Authorization: Bearer $TOKEN" -d '{}' "https://192.0.2.10:8443/v1/vms?wait=300"
 
-fcvm create 2 2048 20          # saves vm-xxxx.key / vm-xxxx.known_hosts
-fcvm ssh vm-xxxx
-fcvm create-async; fcvm status vm-xxxx 120; fcvm creds vm-xxxx
-fcvm delete vm-xxxx
+fcvm create --vcpus 2 --mem 2048 --disk 20 --ttl 3600
+fcvm --json create --no-wait --name job1; fcvm status job1 --wait 120; fcvm creds job1
+fcvm rm job1
 ```
 
 ## Guests

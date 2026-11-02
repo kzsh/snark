@@ -6,7 +6,9 @@ job/state machine, slot (IP/port) allocation, long-polling, TTL reaping and pers
 
 API (all /v1 routes need `Authorization: Bearer <token>`):
   GET    /healthz
-  GET    /fcvm, /fcvm.sha256              public: client script (default URL = this server)
+  GET    /install.sh                      public: client installer (curl -fsSL URL/install.sh | sh)
+  GET    /dl, /dl/<platform>/<bin>[.sha256]  public: prebuilt fcvm / fcvm-tui (server URL baked in)
+  GET    /fcvm[.sha256], /fcvm.sh[.sha256]   public: linux-x86_64 cli binary / legacy bash client
   GET    /v1/images
   GET    /v1/vms
   POST   /v1/vms[?wait=SECONDS]          {"image","vcpus","mem_mib","disk_gib","ttl_seconds","name"}
@@ -516,13 +518,52 @@ class Manager:
             "ssh_command": f"ssh -i {vid}.key -o UserKnownHostsFile={vid}.known_hosts -p {port} {user}@{host}",
         }
 
-    def client_script(self):
-        with open(os.path.join(self.cfg.home, "client", "fcvm"), "rb") as f:
-            script = f.read()
+    # ---------- client distribution (public, no secrets) ----------
+    PLATFORMS = ("linux-x86_64", "linux-aarch64", "darwin-arm64", "darwin-x86_64")
+    CLIENT_BINS = ("fcvm", "fcvm-tui")
+    URL_MARK = b"FCVM_URL_SLOT_7f3a9c:"
+    URL_SLOT_LEN = 256
+    _dist_cache = {}
+
+    def server_url(self):
         host = self.cfg.external_host
         if not re.fullmatch(r"[A-Za-z0-9.:\[\]-]+", host):
             raise ApiError(500, "EXTERNAL_HOST has unexpected characters")
-        return script.replace(b"__FCVM_DEFAULT_URL__", f"https://{host}:{self.cfg.port}".encode(), 1)
+        return f"https://{host}:{self.cfg.port}"
+
+    def client_text(self, name):
+        """install.sh / fcvm.sh with this server's URL substituted."""
+        with open(os.path.join(self.cfg.home, "client", name), "rb") as f:
+            return f.read().replace(b"__FCVM_DEFAULT_URL__", self.server_url().encode())
+
+    def client_binary(self, platform, name):
+        """Prebuilt binary with this server's URL written into its URL slot (cached per file mtime).
+        darwin-arm64 binaries are code-signed, so they are served unmodified (installer writes the URL)."""
+        if platform not in self.PLATFORMS or name not in self.CLIENT_BINS:
+            raise ApiError(404, "unknown platform/binary")
+        path = os.path.join(self.cfg.home, "client", "dist", platform, name)
+        try:
+            mtime = os.stat(path).st_mtime
+        except FileNotFoundError:
+            raise ApiError(404, f"{name} for {platform} is not available on this server")
+        key = (platform, name, self.server_url())
+        hit = self._dist_cache.get(key)
+        if hit and hit[0] == mtime:
+            return hit[1]
+        with open(path, "rb") as f:
+            data = f.read()
+        if platform != "darwin-arm64":
+            idx = data.find(self.URL_MARK)
+            if idx < 0 or data.find(self.URL_MARK, idx + 1) >= 0:
+                raise ApiError(500, "client binary has no unique URL slot")
+            url = self.server_url().encode()
+            room = self.URL_SLOT_LEN - len(self.URL_MARK)
+            if len(url) >= room:
+                raise ApiError(500, "server URL too long for client URL slot")
+            start = idx + len(self.URL_MARK)
+            data = data[:start] + url + b"\0" * (room - len(url)) + data[start + room:]
+        self._dist_cache[key] = (mtime, data)
+        return data
 
     def console(self, vid):
         self.get(vid)
@@ -585,6 +626,45 @@ def make_handler(mgr, expected_auth, limiter):
             self.end_headers()
             self.wfile.write(body)
 
+        def send_bytes(self, status, data, ctype, filename=None):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            if filename:
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def serve_client(self, parts):
+            sha = lambda b: hashlib.sha256(b).hexdigest()
+            if parts == ["install.sh"]:
+                return self.send_bytes(200, mgr.client_text("install.sh"), "text/x-shellscript; charset=utf-8")
+            if parts in (["fcvm.sh"], ["fcvm.sh.sha256"]):
+                data = mgr.client_text("fcvm.sh")
+                if parts[0].endswith(".sha256"):
+                    return self.send_text(200, f"{sha(data)}  fcvm\n")
+                return self.send_bytes(200, data, "text/x-shellscript; charset=utf-8", "fcvm")
+            if parts in (["fcvm"], ["fcvm.sha256"]):  # shorthand: linux x86_64 cli
+                parts = ["dl", "linux-x86_64", parts[0]]
+            if parts == ["dl"]:
+                idx = {}
+                for p in mgr.PLATFORMS:
+                    for b in mgr.CLIENT_BINS:
+                        try:
+                            idx.setdefault(p, {})[b] = sha(mgr.client_binary(p, b))
+                        except ApiError:
+                            pass
+                return self.send_json(200, {"install": f"curl -fsSL {mgr.server_url()}/install.sh | sh",
+                                            "platforms": idx})
+            if len(parts) == 3 and parts[0] == "dl":
+                plat, name = parts[1], parts[2]
+                want_sha = name.endswith(".sha256")
+                data = mgr.client_binary(plat, name[:-7] if want_sha else name)
+                if want_sha:
+                    return self.send_text(200, f"{sha(data)}  {name[:-7]}\n")
+                return self.send_bytes(200, data, "application/octet-stream", name)
+            raise ApiError(404, "not found")
+
         def authorized(self):
             got = self.headers.get("Authorization", "")
             return hmac.compare_digest(got.encode(), expected_auth.encode())
@@ -621,18 +701,11 @@ def make_handler(mgr, expected_auth, limiter):
             try:
                 if parts == ["healthz"] and method == "GET":
                     return self.send_json(200, {"ok": True})
-                if parts in (["fcvm"], ["fcvm.sha256"]) and method == "GET":
-                    # public: the client script holds no secrets; default URL points back at this server
-                    script = mgr.client_script()
-                    if parts == ["fcvm.sha256"]:
-                        return self.send_text(200, hashlib.sha256(script).hexdigest() + "  fcvm\n")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/x-shellscript; charset=utf-8")
-                    self.send_header("Content-Disposition", 'attachment; filename="fcvm"')
-                    self.send_header("Content-Length", str(len(script)))
-                    self.end_headers()
-                    self.wfile.write(script)
-                    return
+                if method == "GET" and parts and (parts[0] in ("install.sh", "fcvm", "fcvm.sha256", "fcvm.sh", "fcvm.sh.sha256", "dl")):
+                    wait_s = limiter.take(self.client_address[0])
+                    if wait_s:
+                        return self.too_many(wait_s, "request rate")
+                    return self.serve_client(parts)
                 ip = self.client_address[0]
                 if not self.authorized():
                     wait_s = limiter.blocked_for_failures(ip)

@@ -2,3 +2,5 @@ cache/
 build/
 bin/
 __pycache__/
+client-rs/target/
+client/dist/

@@ -1,0 +1,35 @@
+#!/bin/sh
+# fcvm client installer:   curl -fsSL __FCVM_DEFAULT_URL__/install.sh | sh
+#   FCVM_INSTALL_DIR=...   install location (default ~/.local/bin)
+#   FCVM_TOKEN=...         also save the API token (otherwise run `fcvm login` afterwards)
+set -eu
+URL="__FCVM_DEFAULT_URL__"
+DIR="${FCVM_INSTALL_DIR:-$HOME/.local/bin}"
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64 | Linux-amd64) P=linux-x86_64 ;;
+    Linux-aarch64 | Linux-arm64) P=linux-aarch64 ;;
+    Darwin-arm64) P=darwin-arm64 ;;
+    Darwin-x86_64) P=darwin-x86_64 ;;
+    *)
+        echo "no prebuilt fcvm for $(uname -s)-$(uname -m); use the bash client instead:" >&2
+        echo "  curl -fsSL $URL/fcvm.sh -o $DIR/fcvm && chmod +x $DIR/fcvm" >&2
+        exit 1 ;;
+esac
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+mkdir -p "$DIR"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+for B in fcvm fcvm-tui; do
+    curl -fsSL "$URL/dl/$P/$B" -o "$TMP/$B"
+    WANT=$(curl -fsSL "$URL/dl/$P/$B.sha256" | cut -d' ' -f1)
+    [ "$WANT" = "$(sha256 "$TMP/$B")" ] || { echo "checksum mismatch for $B" >&2; exit 1; }
+    chmod 755 "$TMP/$B"
+    mv -f "$TMP/$B" "$DIR/$B"
+done
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/fcvm"
+mkdir -p "$CFG" && chmod 700 "$CFG"
+printf '%s\n' "$URL" > "$CFG/url"
+if [ -n "${FCVM_TOKEN:-}" ]; then (umask 077 && printf '%s\n' "$FCVM_TOKEN" > "$CFG/token"); fi
+echo "installed fcvm + fcvm-tui ($P) to $DIR, server $URL"
+case ":$PATH:" in *":$DIR:"*) ;; *) echo "note: $DIR is not on your PATH" ;; esac
+[ -s "$CFG/token" ] || echo "next: fcvm login     (paste the API token)"

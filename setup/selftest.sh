@@ -83,6 +83,27 @@ p2=$("${C[@]}" "$U/v1/vms/$id2/credentials" | jq -r .port)
 e=$(ssh -i "$W/key" "${NEG[@]}" -p "$p2" "$user@$target" true 2>&1) && bad "vm1 key works on vm2" || { grep -q 'Permission denied' <<<"$e" && ok "credentials are unique per VM (vm1 key rejected by vm2)" || bad "uniqueness test inconclusive: $e"; }
 
 for v in "$id" "$id2"; do "${C[@]}" -X DELETE "$U/v1/vms/$v" >/dev/null; done; CREATED=()
+
+# Rust client, as served to clients (server URL baked in), against a real VM
+case "$(uname -m)" in x86_64) PLAT=linux-x86_64 ;; aarch64) PLAT=linux-aarch64 ;; *) PLAT= ;; esac
+if [ -n "$PLAT" ] && [ -x "/opt/microvm/client/dist/$PLAT/fcvm" ]; then
+    RC="$W/rc"; mkdir -p "$RC/bin"
+    if curl -fsS "${TLSOPT[@]}" "$U/dl/$PLAT/fcvm" -o "$RC/bin/fcvm" && chmod +x "$RC/bin/fcvm"; then
+        FC=(env -u FCVM_URL XDG_CONFIG_HOME="$RC/cfg" XDG_DATA_HOME="$RC/data" FCVM_TOKEN="$TOKEN" "$RC/bin/fcvm")
+        [ "${TLS_MODE:-selfsigned}" = selfsigned ] && FC=(env FCVM_CACERT="$TLS_CERT" "${FC[@]}")
+        burl=$("${FC[@]}" config --json 2>/dev/null | jq -r .embedded_url)
+        [ "$burl" = "$(jq -nr --arg h "$EXTERNAL_HOST" --arg p "$API_PORT" '"https://\($h):\($p)"')" ] && ok "rust client: server URL baked in ($burl)" || bad "rust client embedded url: $burl"
+        rid=$("${FC[@]}" --json create --name selftest-rust --vcpus 1 --mem 512 2>&1 | jq -r '.vm.id // empty')
+        [ -n "$rid" ] && CREATED+=("$rid") && ok "rust client: fcvm create -> $rid" || bad "rust client create failed"
+        if [ -n "$rid" ]; then
+            o1=$("${FC[@]}" ssh "$rid" -o BatchMode=yes -o ConnectTimeout=10 -- hostname 2>&1); o2=$("${FC[@]}" ssh selftest-rust -o BatchMode=yes -- uname -s 2>&1)
+            [ "$o1" = "$rid" ] && [ "$o2" = Linux ] && ok "rust client: fcvm ssh (strict host keys, multiplexed, by id and by name)" || bad "rust client ssh: '$o1' / '$o2'"
+            "${FC[@]}" rm "$rid" >/dev/null 2>&1 && ok "rust client: fcvm rm" || bad "rust client rm"
+        fi
+    else
+        bad "could not download rust client from $U/dl/$PLAT/fcvm"
+    fi
+fi
 sleep 3
 [ "$("${C[@]}" "$U/v1/vms" | jq '[.vms[]|select(.id=="'"$id"'" or .id=="'"$id2"'")]|length')" = 0 ] && ok "VMs deleted" || bad "VMs not deleted"
 [ $FAILED = 0 ] && echo "SELFTEST OK" || { echo "SELFTEST FAILED"; exit 1; }

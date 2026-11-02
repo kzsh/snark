@@ -22,7 +22,16 @@ install -m 0644 "$SRC"/guest/* /opt/microvm/guest/
 install -m 0755 "$SRC"/setup/*.sh /opt/microvm/setup/
 install -m 0755 "$SRC"/setup/cf-dns-upsert.py /opt/microvm/setup/
 install -m 0644 "$SRC"/setup/jail-common.sh /opt/microvm/setup/
-install -m 0755 "$SRC"/client/fcvm /opt/microvm/client/
+install -m 0755 "$SRC"/client/fcvm.sh "$SRC"/client/install.sh /opt/microvm/client/
+rm -f /opt/microvm/client/fcvm   # old bash client location (now served as /fcvm.sh)
+if [ -d "$SRC/client/dist" ]; then
+    rm -rf /opt/microvm/client/dist.new
+    cp -r "$SRC/client/dist" /opt/microvm/client/dist.new
+    chmod -R a+rX /opt/microvm/client/dist.new
+    rm -rf /opt/microvm/client/dist && mv /opt/microvm/client/dist.new /opt/microvm/client/dist
+else
+    echo "NOTE: no prebuilt Rust clients (client/dist); build with client-rs/build-dist.sh. /install.sh will 404 binaries."
+fi
 if [ -x "$SRC/bin/firecracker" ] && "$SRC/bin/firecracker" --version | grep -q "${FC_VERSION#v}"; then
     install -m 0755 "$SRC/bin/firecracker" /opt/microvm/bin/firecracker
     install -m 0755 "$SRC/bin/jailer" /opt/microvm/bin/jailer
@@ -145,6 +154,6 @@ cat <<EOF
 API:           https://$EXTERNAL_HOST:$API_PORT
 Token:         sudo cat $TOKEN_FILE      (send as: Authorization: Bearer <token>)
 TLS:           $TLSMSG
-Client CLI:    /opt/microvm/client/fcvm
+Clients:       curl -fsSL https://$EXTERNAL_HOST:$API_PORT/install.sh | sh   (fcvm + fcvm-tui)
 VM ssh ports:  $SSH_PORT_BASE-$((SSH_PORT_BASE + SLOT_COUNT - 1)) on $EXTERNAL_HOST
 EOF
