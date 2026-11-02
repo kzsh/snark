@@ -1,0 +1,15 @@
+[package]
+name = "fcvm-cli"
+description = "fcvm: command-line client for the fcvmd microVM API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fcvm"
+path = "src/main.rs"
+
+[dependencies]
+fcvm-core.workspace = true
+clap.workspace = true
+serde_json.workspace = true
