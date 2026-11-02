@@ -105,5 +105,5 @@ if [ -n "$PLAT" ] && [ -x "/opt/microvm/client/dist/$PLAT/fcvm" ]; then
     fi
 fi
 sleep 3
-[ "$("${C[@]}" "$U/v1/vms" | jq '[.vms[]|select(.id=="'"$id"'" or .id=="'"$id2"'")]|length')" = 0 ] && ok "VMs deleted" || bad "VMs not deleted"
+[ "$("${C[@]}" "$U/v1/vms" | jq '[.vms[]|select(.id=="'"$id"'" or .id=="'"$id2"'")]|length')" = 0 ] && ok "selftest VMs deleted ($id $id2; other VMs untouched)" || bad "selftest VMs not deleted"
 [ $FAILED = 0 ] && echo "SELFTEST OK" || { echo "SELFTEST FAILED"; exit 1; }
