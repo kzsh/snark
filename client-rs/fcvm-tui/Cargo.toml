@@ -1,0 +1,15 @@
+[package]
+name = "fcvm-tui"
+description = "fcvm-tui: live terminal dashboard for the fcvmd microVM API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fcvm-tui"
+path = "src/main.rs"
+
+[dependencies]
+fcvm-core.workspace = true
+clap.workspace = true
+ratatui = "0.29"
