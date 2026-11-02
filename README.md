@@ -176,6 +176,24 @@ fcvm rm job1
   sudo -u microvm env TMPDIR=/var/lib/microvm/tmp /opt/microvm/scripts/build-image.sh debian-12
   ```
 
+## Monitoring: `sudo fcvm-top`
+A btop-style live view of the host, run on the server. It's the fourth crate in `client-rs/`.
+It reads `/proc`, `/sys`, systemd, the journal and the state dir directly, so it keeps working when
+fcvmd is down.
+
+* **Host:** CPU total, per-core and history; memory, including RAM committed to VMs; swap; load; disk
+  usage of the state dir and of VM disks; throughput on the LAN interface and on `fcbr0`, with history.
+* **Services:** state and restarts of `fcvmd`, `microvm-net` and `certbot.timer`; API liveness and
+  latency; days left on the TLS cert and the next renewal check; slots and memory budget used; auth
+  failures and 429s in the last hour.
+* **VMs:** status, slot, port, Firecracker PID, jailed uid, CPU%, RSS, threads, real vs. allocated disk,
+  per-VM network rates from the tap, established SSH connections (if conntrack procfs exists), uptime
+  and TTL.
+* **Orphans:** Firecracker processes without a state dir are flagged as `orphan`.
+* **Panes:** details for the selected VM with a CPU sparkline, or its live serial console (Tab), plus a
+  streaming event journal of fcvmd and the VM units (`a` toggles HTTP access lines).
+* **Actions:** `s` stop/start, `R` restart, `d` delete, through the API with the server's token.
+
 ## Operations
 * `systemctl restart fcvmd`: VMs keep running (`KillMode=process`) and are re-adopted.
 * After a host reboot, VMs that were running restart automatically (`AUTOSTART=1`) with the same IP, port and keys.

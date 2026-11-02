@@ -45,6 +45,11 @@ else
     rm -rf "$t"
 fi
 /opt/microvm/bin/firecracker --version | head -1
+if [ -x "$SRC/bin/fcvm-top" ]; then
+    install -m 0755 "$SRC/bin/fcvm-top" /opt/microvm/bin/fcvm-top
+    ln -sfn /opt/microvm/bin/fcvm-top /usr/local/bin/fcvm-top
+    echo "fcvm-top installed (run: sudo fcvm-top)"
+fi
 
 say "config -> /etc/microvm"
 install -d -m 0755 /etc/microvm
@@ -154,6 +159,7 @@ cat <<EOF
 API:           https://$EXTERNAL_HOST:$API_PORT
 Token:         sudo cat $TOKEN_FILE      (send as: Authorization: Bearer <token>)
 TLS:           $TLSMSG
+Monitor:       sudo fcvm-top
 Clients:       curl -fsSL https://$EXTERNAL_HOST:$API_PORT/install.sh | sh   (fcvm + fcvm-tui)
 VM ssh ports:  $SSH_PORT_BASE-$((SSH_PORT_BASE + SLOT_COUNT - 1)) on $EXTERNAL_HOST
 EOF

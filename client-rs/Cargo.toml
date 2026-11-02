@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["fcvm-core", "fcvm-cli", "fcvm-tui"]
+members = ["fcvm-core", "fcvm-cli", "fcvm-tui", "fcvm-top"]
 
 [workspace.package]
 version = "0.2.0"

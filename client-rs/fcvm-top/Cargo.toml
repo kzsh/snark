@@ -1,0 +1,17 @@
+[package]
+name = "fcvm-top"
+description = "fcvm-top: btop-style host monitor for the fcvmd microVM server (runs on the server)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fcvm-top"
+path = "src/main.rs"
+
+[dependencies]
+fcvm-core.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+ratatui = "0.29"
+libc = "0.2"
