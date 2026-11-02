@@ -161,9 +161,9 @@ pub fn sanitize_terminal_text(s: &str) -> String {
 pub fn human_duration(secs: u64) -> String {
     match secs {
         s if s < 90 => format!("{s}s"),
-        s if s < 90 * 60 => format!("{}m", s / 60),
-        s if s < 48 * 3600 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86400),
+        s if s < 90 * 60 => format!("{}m", (s + 30) / 60),
+        s if s < 48 * 3600 => format!("{}h", (s + 1800) / 3600),
+        s => format!("{}d", (s + 43200) / 86400),
     }
 }
 
