@@ -20,6 +20,7 @@ runtime or a general-purpose VM manager.
 - [TLS](#tls)
 - [HTTP API](#http-api)
 - [Clients](#clients)
+- [Client computers and tokens](#client-computers-and-tokens)
 - [Monitoring](#monitoring)
 - [Guests](#guests)
 - [LAN access](#lan-access)
@@ -85,8 +86,8 @@ Default paths on the host:
 - The guest kernel is downloaded from the Firecracker project's CI artifact bucket. Those artifacts
   are intended for Firecracker's own testing and may move or disappear; neither the kernel nor the
   Debian image download is currently checksum-verified.
-- There is one API token. There are no users, per-client tokens, quotas per client or audit log of
-  who created what.
+- Client computers are isolated from each other's VMs, but there are no per-client quotas: one
+  client can use all slots and the whole memory budget. There is no audit log beyond fcvmd's journal.
 - Private keys of VMs stay on the host and can be fetched again until the VM is deleted.
 - The API server is Python's `http.server` with TLS, authentication and rate limits. It has been
   used on a LAN; for exposure to the internet a reverse proxy in front of it is advisable.
@@ -167,7 +168,7 @@ The file in `config/` documents every setting. The ones most likely to need chan
 After editing, restart the daemon (`sudo systemctl restart fcvmd`) or, for network settings,
 re-run the installer.
 
-To rotate the API token:
+To rotate the admin token (client tokens are not affected):
 
 ```sh
 openssl rand -hex 32 | sudo tee /etc/microvm/api-token >/dev/null && sudo systemctl restart fcvmd
@@ -210,7 +211,10 @@ Certificate Transparency logs).
 
 ## HTTP API
 
-All `/v1` routes require `Authorization: Bearer <token>`. Responses are JSON.
+All `/v1` routes require `Authorization: Bearer <token>`, either the admin token or a client token
+(see [Client computers and tokens](#client-computers-and-tokens)). With a client token, the VM
+routes only cover that client's VMs; other VMs answer `404` as if they did not exist. Responses are
+JSON.
 
 | method | path | description |
 |---|---|---|
@@ -228,6 +232,11 @@ All `/v1` routes require `Authorization: Bearer <token>`. Responses are JSON.
 | `DELETE` | `/v1/vms/{id}/egress/{grant_id}` | revoke one grant |
 | `DELETE` | `/v1/vms/{id}/egress` | revoke all grants of the VM |
 | `GET` | `/v1/images` | available images and the default |
+| `GET` | `/v1/whoami` | `{"role": "admin"}` or `{"role": "client", "client": {...}}` |
+| `GET` | `/v1/clients` | admin: registered clients, with VM counts and last use |
+| `POST` | `/v1/clients` | admin: `{"name": "laptop", "replace": false}` registers a client; the response contains its token, shown only this once. `replace` issues a new token to an existing client |
+| `DELETE` | `/v1/clients/{id or name}[?delete_vms=1]` | admin: remove a client; `409` while it owns VMs unless `delete_vms=1` |
+| `POST` | `/v1/vms/{id}/owner` | admin: `{"client": "laptop"}` transfers a VM (`null` = admin) |
 | `GET` | `/healthz` | liveness, no authentication |
 
 The maximum `wait` is 600 seconds.
@@ -312,7 +321,7 @@ macOS arm64 and x86_64) without authentication, together with an installer:
 
 ```sh
 curl -fsSL https://vm.example.com:8443/install.sh | sh   # installs to ~/.local/bin, verifies checksums
-fcvm login                                              # reads the token, stores it in ~/.config/fcvm/token
+fcvm login                                              # paste a token; see below
 ```
 
 Binaries downloaded from a server have that server's URL written into them (macOS arm64 binaries
@@ -335,7 +344,11 @@ fcvm allow <vm> IP:PORT[-PORT][/udp]... [--ttl 2h] [--note TEXT]   # prompts for
 fcvm revoke <vm> <grant-id|IP:PORT[/udp]>... | --all
 fcvm grants <vm>
 fcvm rm <vm>...
-fcvm images | config | login
+fcvm login [--name N] [--replace] [--adopt] [--admin]
+fcvm whoami
+fcvm clients [ls | add <name> [--replace] | rm <name> [--delete-vms]]   # admin token
+fcvm transfer <vm> <client|admin>                                       # admin token
+fcvm images | config
 ```
 
 `<vm>` is an ID or a unique name. Every command accepts `--json`. Credentials are cached in
@@ -353,6 +366,41 @@ without a prebuilt binary.
 
 Other public download endpoints: `GET /dl` (platforms and checksums),
 `GET /dl/<platform>/<fcvm|fcvm-tui>[.sha256]`, and `GET /fcvm` (the Linux x86_64 CLI).
+
+## Client computers and tokens
+
+Several computers can share one server without seeing or changing each other's VMs. Each client
+computer has its own token; the token in `/etc/microvm/api-token` is the **admin** token.
+
+- A **client token** (`fcvmc_…`) sees only the VMs created with it: listing, status, credentials,
+  console, start/stop, delete and LAN grants. Other clients' VMs answer `404`.
+- The **admin token** sees every VM, with its owner, and manages clients and ownership. VMs created
+  with the admin token are owned by the admin.
+
+Registering a computer: run `fcvm login` on it and paste the admin token. The client registers
+itself under its hostname (or `--name`), stores only its own token in `~/.config/fcvm/token`, and
+discards the admin token. If VMs owned by the admin exist, it offers to take them over (`--adopt`
+does so without asking). Logging in again under a name that exists requires `--replace`, which
+issues a new token and invalidates the old one; the VMs stay with the client.
+
+Without handing the admin token to the computer: run `fcvm clients add <name>` where the admin token
+is available, and on the new computer `fcvm login` with the printed token.
+
+```sh
+fcvm clients                      # id, name, VM count, last use, last IP
+fcvm clients add ci-runner        # prints the new client's token once
+fcvm clients rm old-laptop        # refused while it owns VMs; --delete-vms deletes them
+fcvm transfer web laptop          # or: fcvm transfer web admin
+fcvm whoami
+```
+
+On a computer logged in as a client, these commands ask for the admin token (or read
+`FCVM_ADMIN_TOKEN`). `fcvm login --admin` stores the admin token itself, for an administrator's
+machine.
+
+fcvmd keeps clients in `/var/lib/microvm/clients.json` (0600) with only a SHA-256 hash of each
+token. `fcvm-top` on the server shows each VM's owner. The bash client `client/fcvm.sh` works with
+either kind of token but cannot register clients.
 
 ## Monitoring
 
@@ -421,8 +469,9 @@ file revokes all grants.
 
 ## Security model
 
-The threat model is: API clients are trusted with the token; users of a VM have root inside that VM
-and are not trusted beyond it.
+The threat model is: the holder of the admin token is trusted with everything; a client token holder
+is trusted with that client's VMs only; users of a VM have root inside that VM and are not trusted
+beyond it.
 
 - **Host processes.** fcvmd and the scripts run as the unprivileged user `microvm`. The only root
   components are the network setup at boot, the per-VM jailer units and their helper scripts
@@ -436,16 +485,19 @@ and are not trusted beyond it.
   cgroup features are not used; the units live in systemd's cgroups.
 - **Network.** Guests can reach the internet but not the host, other guests (bridge ports are
   isolated) or private ranges, except LAN destinations explicitly granted to that VM (checked per
-  packet, revocable). The root helper that applies grants treats the grants file as untrusted. Only TCP port 22 of each guest is reachable from outside, through the
-  host's DNAT port for that slot.
+  packet, revocable). The root helper that applies grants treats the grants file as untrusted.
+  Only TCP port 22 of each guest is reachable from outside, through the host's DNAT port for that
+  slot. Note that this port is reachable by anyone on the network; SSH keys, not the API, protect it.
 - **Keys.** All keys are elliptic-curve: per-VM client keys and guest host keys are Ed25519, the TLS
   key is ECDSA P-384. Guest sshd accepts only Ed25519 public keys, uses Curve25519 key exchange
   (preferring the `mlkem768x25519` and `sntrup761x25519` hybrids) and AEAD ciphers.
-- **Secrets on the host.** The API token is in `/etc/microvm/api-token` (root:microvm 0640). VM
+- **Secrets on the host.** The admin token is in `/etc/microvm/api-token` (root:microvm 0640);
+  client tokens are stored only as SHA-256 hashes in `/var/lib/microvm/clients.json` (0600). VM
   private keys are in `/var/lib/microvm/vms/<id>/` (directory 0700, key 0600) until the VM is deleted.
   The Cloudflare token, if used, is root-only.
-- **API.** The token is compared in constant time; failed attempts are delayed and rate-limited per
-  client IP.
+- **API.** The admin token is compared in constant time, client tokens are looked up by their
+  SHA-256 hash; failed attempts are delayed and rate-limited per client IP. Client tokens carry no
+  admin rights and cannot see that other clients' VMs exist.
 
 ## Rate limiting
 
@@ -458,7 +510,7 @@ each command through a separate `ssh host command`.
   (`-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cm-%C`, as `fcvm ssh` does)
   avoids most new connections altogether.
 - **API, failed authentication**: after `AUTH_FAIL_LIMIT` (10) failures within `AUTH_FAIL_WINDOW`
-  (300 s), further requests with an invalid token from that IP get `429`. Requests with the valid
+  (300 s), further requests with an invalid token from that IP get `429`. Requests with a valid
   token are not affected, so clients sharing an IP keep working.
 - **API, authenticated requests**: a per-IP budget of `REQ_RATE_PER_SEC` (20) with bursts of
   `REQ_BURST` (200). Long-polling with `?wait=` counts as one request.

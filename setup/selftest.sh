@@ -20,6 +20,7 @@ ok() { echo "PASS: $*"; }; bad() { echo "FAIL: $*"; FAILED=1; }; FAILED=0
 CREATED=()
 cleanup() {
     for v in "${CREATED[@]}"; do "${C[@]}" -X DELETE "$U/v1/vms/$v" >/dev/null 2>&1 || true; done
+    for c in selftest-a selftest-b; do "${C[@]}" -X DELETE "$U/v1/clients/$c?delete_vms=1" >/dev/null 2>&1 || true; done
     rm -rf "$W"
 }
 trap cleanup EXIT
@@ -110,7 +111,31 @@ code=$("${C[@]}" -o /dev/null -w '%{http_code}' "$U/v1/vms/$id2/credentials"); [
 p2=$("${C[@]}" "$U/v1/vms/$id2/credentials" | jq -r .port)
 e=$(ssh -i "$W/key" "${NEG[@]}" -p "$p2" "$user@$target" true 2>&1) && bad "vm1 key works on vm2" || { grep -q 'Permission denied' <<<"$e" && ok "credentials are unique per VM (vm1 key rejected by vm2)" || bad "uniqueness test inconclusive: $e"; }
 
-for v in "$id" "$id2"; do "${C[@]}" -X DELETE "$U/v1/vms/$v" >/dev/null; done; CREATED=()
+# per-client isolation: give vm2 to client A; client B must not see or touch it
+for c in selftest-a selftest-b; do "${C[@]}" -X DELETE "$U/v1/clients/$c?delete_vms=1" >/dev/null 2>&1; done
+TA=$("${C[@]}" -d '{"name":"selftest-a"}' "$U/v1/clients" | jq -r .token)
+TB=$("${C[@]}" -d '{"name":"selftest-b"}' "$U/v1/clients" | jq -r .token)
+CA=(curl -sS "${TLSOPT[@]}" -H "Authorization: Bearer $TA"); CB=(curl -sS "${TLSOPT[@]}" -H "Authorization: Bearer $TB")
+if [[ "$TA" == fcvmc_* && "$TB" == fcvmc_* ]]; then
+    ok "registered clients selftest-a and selftest-b"
+    "${C[@]}" -d '{"client":"selftest-a"}' "$U/v1/vms/$id2/owner" >/dev/null
+    [ "$("${CA[@]}" "$U/v1/vms" | jq -r '[.vms[].id] | join(" ")')" = "$id2" ] && ok "client A lists only its VM" || bad "client A list"
+    [ "$("${CB[@]}" "$U/v1/vms" | jq '.vms | length')" = 0 ] && ok "client B lists no VMs" || bad "client B sees VMs"
+    codes=""
+    for ep in "" /credentials /console /egress; do codes+="$("${CB[@]}" -o /dev/null -w '%{http_code}' "$U/v1/vms/$id2$ep") "; done
+    codes+="$("${CB[@]}" -o /dev/null -w '%{http_code}' -X POST "$U/v1/vms/$id2/stop") "
+    codes+="$("${CB[@]}" -o /dev/null -w '%{http_code}' -X DELETE "$U/v1/vms/$id2")"
+    [ "$codes" = "404 404 404 404 404 404" ] && ok "client B gets 404 for client A's VM (read, credentials, stop, delete)" || bad "client B on A's VM: $codes"
+    [ "$("${CA[@]}" -o /dev/null -w '%{http_code}' "$U/v1/vms/$id2/credentials")" = 200 ] && ok "client A fetches its credentials" || bad "client A credentials"
+    [ "$("${CA[@]}" -o /dev/null -w '%{http_code}' "$U/v1/clients")" = 403 ] && ok "client tokens cannot manage clients (403)" || bad "client reached /v1/clients"
+    [ "$("${C[@]}" "$U/v1/vms/$id2" | jq -r .vm.owner_name)" = selftest-a ] && ok "admin sees owner selftest-a" || bad "owner not shown to admin"
+    for c in selftest-a selftest-b; do "${C[@]}" -X DELETE "$U/v1/clients/$c?delete_vms=1" >/dev/null; done
+    [ "$("${CA[@]}" -o /dev/null -w '%{http_code}' "$U/v1/vms")" = 401 ] && ok "removed client's token is rejected" || bad "removed client token still works"
+else
+    bad "registering clients failed"
+fi
+
+for v in "$id" "$id2"; do "${C[@]}" -X DELETE "$U/v1/vms/$v" >/dev/null 2>&1; done; CREATED=()
 
 # Rust client, as served to clients (server URL baked in), against a real VM
 case "$(uname -m)" in x86_64) PLAT=linux-x86_64 ;; aarch64) PLAT=linux-aarch64 ;; *) PLAT= ;; esac
