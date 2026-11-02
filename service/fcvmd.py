@@ -74,7 +74,7 @@ class Config:
         self.token_file = c.get("TOKEN_FILE", "/etc/microvm/api-token")
         self.tls_cert = c.get("TLS_CERT", "")
         self.tls_key = c.get("TLS_KEY", "")
-        self.external_host = c.get("EXTERNAL_HOST", "127.0.0.1")
+        self.external_host = c.get("EXTERNAL_HOST") or "127.0.0.1"
         self.subnet_prefix = c.get("SUBNET_PREFIX", "172.30.0")
         self.slot_count = int(c.get("SLOT_COUNT", "64"))
         self.slot_ip_offset = int(c.get("SLOT_IP_OFFSET", "10"))

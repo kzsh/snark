@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Check the Cloudflare token in /etc/microvm/cloudflare.ini (never prints the token).
-usage: sudo setup/cf-check.py [zone]   (default zone: example.com)"""
+usage: sudo setup/cf-check.py <zone>      e.g. sudo setup/cf-check.py example.com"""
 import json
 import re
 import sys
 import urllib.error
 import urllib.request
 
-ZONE = sys.argv[1] if len(sys.argv) > 1 else "example.com"
+if len(sys.argv) != 2:
+    sys.exit(__doc__)
+ZONE = sys.argv[1]
 PATH = "/etc/microvm/cloudflare.ini"
 
 

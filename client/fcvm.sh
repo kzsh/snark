@@ -16,7 +16,7 @@ FCVM_DEFAULT_URL="__FCVM_DEFAULT_URL__"   # filled in by the server when downloa
 cmd=${1:-help}; shift || true
 case "$cmd" in help|-h|--help) usage; exit 0 ;; esac
 if [ -z "${FCVM_URL:-}" ]; then
-    case "$FCVM_DEFAULT_URL" in __*) echo "set FCVM_URL (e.g. https://snark.example.com:8443)" >&2; exit 1 ;; esac
+    case "$FCVM_DEFAULT_URL" in __*) echo "set FCVM_URL (e.g. https://vm.example.com:8443)" >&2; exit 1 ;; esac
     FCVM_URL=$FCVM_DEFAULT_URL
 fi
 TOKEN_FILE=${FCVM_TOKEN_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/fcvm/token}
