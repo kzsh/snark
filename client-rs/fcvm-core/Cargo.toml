@@ -1,0 +1,14 @@
+[package]
+name = "fcvm-core"
+description = "Shared library for the fcvmd microVM API clients (config, HTTP/TLS, types, credential cache)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "2", features = ["json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+webpki-roots = "0.26"

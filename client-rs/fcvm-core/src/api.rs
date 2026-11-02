@@ -1,0 +1,272 @@
+use crate::types::*;
+use crate::{is_vm_id, Config, Error, Result};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use serde_json::Value;
+use std::io::BufReader;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Blocking client for the fcvmd API. Cheap to clone (shares the connection pool).
+#[derive(Clone)]
+pub struct Api {
+    pub config: Config,
+    agent: ureq::Agent,
+}
+
+impl Api {
+    pub fn new(config: Config) -> Result<Api> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| Error::msg(format!("tls: {e}")))?;
+        let tls = if config.insecure {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+                .with_no_client_auth()
+        } else {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            if let Some(p) = &config.cacert {
+                let f = std::fs::File::open(p)
+                    .map_err(|e| Error::msg(format!("cacert {}: {e}", p.display())))?;
+                for cert in rustls_pemfile::certs(&mut BufReader::new(f)) {
+                    let cert =
+                        cert.map_err(|e| Error::msg(format!("cacert {}: {e}", p.display())))?;
+                    roots
+                        .add(cert)
+                        .map_err(|e| Error::msg(format!("cacert {}: {e}", p.display())))?;
+                }
+            }
+            builder.with_root_certificates(roots).with_no_client_auth()
+        };
+        let agent = ureq::AgentBuilder::new()
+            .tls_config(Arc::new(tls))
+            .timeout_connect(Duration::from_secs(10))
+            .user_agent(concat!("fcvm/", env!("CARGO_PKG_VERSION")))
+            .build();
+        Ok(Api { config, agent })
+    }
+
+    /// Returns (status, body). Non-2xx responses become `Err` with the server's error message.
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        wait: u64,
+    ) -> Result<(u16, String)> {
+        let url = format!("{}{}", self.config.url, path);
+        let req = self
+            .agent
+            .request(method, &url)
+            .set("Authorization", &format!("Bearer {}", self.config.token))
+            .timeout(Duration::from_secs(wait + 30));
+        let res = match body {
+            Some(b) => req.send_json(b.clone()),
+            None => req.call(),
+        };
+        let (code, text) = match res {
+            Ok(r) => (
+                r.status(),
+                r.into_string().map_err(|e| Error::msg(e.to_string()))?,
+            ),
+            Err(ureq::Error::Status(code, r)) => {
+                let retry = r.header("Retry-After").and_then(|v| v.parse().ok());
+                let text = r.into_string().unwrap_or_default();
+                let message = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+                    .unwrap_or_else(|| text.trim().chars().take(300).collect());
+                return Err(Error {
+                    status: Some(code),
+                    message,
+                    retry_after: retry,
+                });
+            }
+            Err(ureq::Error::Transport(t)) => {
+                let s = t.to_string();
+                let hint = if s.contains("UnknownIssuer") {
+                    " (self-signed server? pass --cacert cert.pem / FCVM_CACERT)"
+                } else if s.contains("CaUsedAsEndEntity") {
+                    " (server cert is a CA cert; regenerate it with CA:FALSE, or use --insecure)"
+                } else {
+                    ""
+                };
+                return Err(Error::msg(format!(
+                    "cannot reach {}: {s}{hint}",
+                    self.config.url
+                )));
+            }
+        };
+        Ok((code, text))
+    }
+
+    fn json(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        wait: u64,
+    ) -> Result<(u16, Value)> {
+        let (code, text) = self.call(method, path, body, wait)?;
+        let v = serde_json::from_str(&text)
+            .map_err(|e| Error::msg(format!("bad JSON from server: {e}")))?;
+        Ok((code, v))
+    }
+
+    fn vm_from(v: &Value) -> Result<Vm> {
+        serde_json::from_value(v.get("vm").cloned().unwrap_or(Value::Null))
+            .map_err(|e| Error::msg(format!("unexpected response: {e}")))
+    }
+
+    pub fn health(&self) -> Result<()> {
+        self.call("GET", "/healthz", None, 0).map(|_| ())
+    }
+
+    pub fn images(&self) -> Result<Images> {
+        let (_, v) = self.json("GET", "/v1/images", None, 0)?;
+        serde_json::from_value(v).map_err(|e| Error::msg(e.to_string()))
+    }
+
+    pub fn list(&self) -> Result<Vec<Vm>> {
+        let (_, v) = self.json("GET", "/v1/vms", None, 0)?;
+        let mut vms: Vec<Vm> =
+            serde_json::from_value(v.get("vms").cloned().unwrap_or(Value::Array(vec![])))
+                .map_err(|e| Error::msg(e.to_string()))?;
+        vms.sort_by(|a, b| {
+            a.created_at
+                .partial_cmp(&b.created_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(vms)
+    }
+
+    /// `wait` > 0 long-polls until the VM leaves a transitional state (or the wait elapses).
+    pub fn get(&self, id: &str, wait: u64) -> Result<Vm> {
+        let (_, v) = self.json("GET", &format!("/v1/vms/{id}?wait={wait}"), None, wait)?;
+        Self::vm_from(&v)
+    }
+
+    /// `wait` = Some(secs): block until running/failed (sync). None: return immediately (async job).
+    pub fn create(&self, req: &CreateRequest, wait: Option<u64>) -> Result<CreateOutcome> {
+        let body = serde_json::to_value(req).map_err(|e| Error::msg(e.to_string()))?;
+        let w = wait.unwrap_or(0);
+        let path = if w > 0 {
+            format!("/v1/vms?wait={w}")
+        } else {
+            "/v1/vms".to_string()
+        };
+        let (_, v) = self.json("POST", &path, Some(&body), w)?;
+        let vm = Self::vm_from(&v)?;
+        match v.get("credentials") {
+            Some(c) if !c.is_null() => Ok(CreateOutcome::Ready {
+                vm,
+                credentials: serde_json::from_value(c.clone())
+                    .map_err(|e| Error::msg(e.to_string()))?,
+            }),
+            _ => Ok(CreateOutcome::Pending(vm)),
+        }
+    }
+
+    /// 409 until the VM is running; `wait` long-polls first.
+    pub fn credentials(&self, id: &str, wait: u64) -> Result<Credentials> {
+        let (_, v) = self.json(
+            "GET",
+            &format!("/v1/vms/{id}/credentials?wait={wait}"),
+            None,
+            wait,
+        )?;
+        serde_json::from_value(v).map_err(|e| Error::msg(e.to_string()))
+    }
+
+    pub fn console(&self, id: &str) -> Result<String> {
+        Ok(self
+            .call("GET", &format!("/v1/vms/{id}/console"), None, 0)?
+            .1)
+    }
+
+    pub fn start(&self, id: &str) -> Result<Vm> {
+        Self::vm_from(
+            &self
+                .json("POST", &format!("/v1/vms/{id}/start"), None, 0)?
+                .1,
+        )
+    }
+
+    pub fn stop(&self, id: &str) -> Result<Vm> {
+        Self::vm_from(&self.json("POST", &format!("/v1/vms/{id}/stop"), None, 0)?.1)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<Vm> {
+        Self::vm_from(&self.json("DELETE", &format!("/v1/vms/{id}"), None, 0)?.1)
+    }
+
+    /// Accept a VM id or a VM name (must be unique).
+    pub fn resolve(&self, ident: &str) -> Result<String> {
+        if is_vm_id(ident) {
+            return Ok(ident.to_string());
+        }
+        let hits: Vec<Vm> = self
+            .list()?
+            .into_iter()
+            .filter(|v| v.name() == ident)
+            .collect();
+        match hits.len() {
+            1 => Ok(hits[0].id.clone()),
+            0 => Err(Error::msg(format!("no VM with id or name '{ident}'"))),
+            n => Err(Error::msg(format!(
+                "name '{ident}' matches {n} VMs; use the id"
+            ))),
+        }
+    }
+}
+
+/// `--insecure`: accept any server certificate (signatures are still checked).
+#[derive(Debug)]
+struct NoVerify(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
