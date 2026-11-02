@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Applies per-VM egress grants (written by fcvmd) to the FCVM-EGRESS firewall chain.
+# Started on demand by fcvmd (allowed by the polkit rule); also applied by net-up.sh.
+[Unit]
+Description=microvm-host: apply per-VM egress grants
+After=microvm-net.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/microvm/setup/egress-apply.sh
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full

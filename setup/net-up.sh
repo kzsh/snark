@@ -41,8 +41,16 @@ done
 IPT_ONLY=1 "$(dirname "$0")/net-down.sh"
 
 # --- filter --------------------------------------------------------------------
+# Traffic *to* guests: only replies, and the DNATed ssh port.
+# Traffic *from* guests: replies to inbound ssh pass; everything a guest originates is checked on
+# every packet (not only NEW), so revoking a LAN grant also cuts connections that are already open.
+# Private destinations pass only through a grant in FCVM-EGRESS (filled by egress-apply.sh from
+# fcvmd's per-VM grants); the internet is reachable without restriction for now.
+iptables -N FCVM-EGRESS
 iptables -N FCVM-FWD
-iptables -A FCVM-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -A FCVM-FWD -o "$BRIDGE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -A FCVM-FWD -i "$BRIDGE" -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT
+iptables -A FCVM-FWD -i "$BRIDGE" -p icmp -m conntrack --ctstate RELATED -j ACCEPT
 if [ "${NET_SSH_NEWCONN_PER_MIN:-0}" -gt 0 ]; then
     iptables -A FCVM-FWD -o "$BRIDGE" -p tcp --dport 22 -m conntrack --ctstate DNAT,NEW \
         -m hashlimit --hashlimit-name fcvm-ssh --hashlimit-mode srcip,dstip \
@@ -50,6 +58,7 @@ if [ "${NET_SSH_NEWCONN_PER_MIN:-0}" -gt 0 ]; then
 fi
 iptables -A FCVM-FWD -o "$BRIDGE" -p tcp --dport 22 -m conntrack --ctstate DNAT -j ACCEPT
 iptables -A FCVM-FWD -i "$BRIDGE" -o "$BRIDGE" -j DROP
+iptables -A FCVM-FWD -i "$BRIDGE" -j FCVM-EGRESS
 if [ "${BLOCK_PRIVATE_NETS:-1}" = 1 ]; then
     for n in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 224.0.0.0/4; do
         iptables -A FCVM-FWD -i "$BRIDGE" -d "$n" -j DROP
@@ -86,5 +95,7 @@ iptables -t nat -I OUTPUT 1 ! -d 127.0.0.0/8 -m addrtype --dst-type LOCAL -j FCV
 iptables -t nat -N FCVM-SNAT
 iptables -t nat -A FCVM-SNAT -s "$SUBNET" ! -o "$BRIDGE" -j MASQUERADE
 iptables -t nat -I POSTROUTING 1 -j FCVM-SNAT
+
+"$(dirname "$0")/egress-apply.sh" || echo "WARNING: egress grants not applied; guests have no LAN access" >&2
 
 echo "microvm network up: $BRIDGE $GATEWAY_IP/24, $SLOT_COUNT taps, ssh ports $SSH_PORT_BASE-$((SSH_PORT_BASE + SLOT_COUNT - 1))"

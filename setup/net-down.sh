@@ -12,6 +12,7 @@ del_jumps() { # table chain target
     iptables -t "$1" -F "$3" 2>/dev/null; iptables -t "$1" -X "$3" 2>/dev/null
 }
 del_jumps filter FORWARD FCVM-FWD
+iptables -F FCVM-EGRESS 2>/dev/null; iptables -X FCVM-EGRESS 2>/dev/null
 del_jumps filter INPUT FCVM-IN
 del_jumps filter INPUT FCVM-API
 del_jumps nat PREROUTING FCVM-DNAT

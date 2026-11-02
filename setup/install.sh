@@ -106,7 +106,7 @@ fi
 
 say "state -> $STATE_DIR"
 install -d -m 0750 -o microvm -g microvm "$STATE_DIR" "$STATE_DIR/vms" "$STATE_DIR/images" "$STATE_DIR/tmp" \
-    "$STATE_DIR/jail" "$STATE_DIR/jail/firecracker"
+    "$STATE_DIR/jail" "$STATE_DIR/jail/firecracker" "$STATE_DIR/egress"
 IMG="$STATE_DIR/images/$DEFAULT_IMAGE"
 SRCIMG="$SRC/build/images/$DEFAULT_IMAGE"
 if [ ! -f "$IMG/rootfs.ext4" ] || { [ -f "$SRCIMG/built-at" ] && ! cmp -s "$SRCIMG/built-at" "$IMG/built-at"; }; then
@@ -123,7 +123,8 @@ if [ ! -f "$IMG/rootfs.ext4" ] || { [ -f "$SRCIMG/built-at" ] && ! cmp -s "$SRCI
 fi
 
 say "systemd units"
-install -m 0644 "$SRC"/systemd/microvm-net.service "$SRC"/systemd/fcvmd.service /etc/systemd/system/
+install -m 0644 "$SRC"/systemd/microvm-net.service "$SRC"/systemd/fcvmd.service \
+    "$SRC"/systemd/microvm-egress.service /etc/systemd/system/
 sed "s#/var/lib/microvm#$STATE_DIR#g" "$SRC/systemd/microvm@.service" > /etc/systemd/system/microvm@.service
 sed -i "s#^ExecStop=\(.*\)#Environment=STOP_GRACE_SECONDS=${STOP_GRACE_SECONDS:-15}\nExecStop=\1#" /etc/systemd/system/microvm@.service
 install -d -m 0755 /etc/polkit-1/rules.d

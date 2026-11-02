@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// microvm-host: allow the fcvmd service user to manage ONLY its own per-VM units.
+// microvm-host: allow the fcvmd service user to manage ONLY its own per-VM units,
+// and to trigger the egress-grant helper.
 polkit.addRule(function(action, subject) {
     if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "microvm") {
         var unit = action.lookup("unit") || "";
         var verb = action.lookup("verb") || "";
         if (/^microvm@vm-[0-9a-f]{10}\.service$/.test(unit) &&
             ["start", "stop", "restart", "kill", "reset-failed"].indexOf(verb) >= 0) {
+            return polkit.Result.YES;
+        }
+        // re-apply per-VM egress grants from the state directory (see setup/egress-apply.sh)
+        if (unit == "microvm-egress.service" && ["start", "restart"].indexOf(verb) >= 0) {
             return polkit.Result.YES;
         }
     }
