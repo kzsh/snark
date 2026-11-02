@@ -62,8 +62,10 @@ if [ ! -s "$TOKEN_FILE" ]; then
     echo "generated API token"
 fi
 chown root:microvm "$TOKEN_FILE"; chmod 0640 "$TOKEN_FILE"
-if [ -s "$TLS_KEY" ] && ! openssl pkey -in "$TLS_KEY" -noout -text 2>/dev/null | grep -q 'NIST CURVE: P-384'; then
-    echo "existing TLS key is not ECDSA P-384 - regenerating (clients must re-fetch cert.pem)"
+if [ -s "$TLS_KEY" ] && { ! openssl pkey -in "$TLS_KEY" -noout -text 2>/dev/null | grep -q 'NIST CURVE: P-384' ||
+    { [ "${TLS_MODE:-selfsigned}" = selfsigned ] && openssl x509 -in "$TLS_CERT" -noout -ext basicConstraints 2>/dev/null | grep -q 'CA:TRUE'; }; }; then
+    # (rustls/webpki clients reject a CA:TRUE certificate used as the server certificate)
+    echo "existing TLS cert/key needs regenerating (P-384, non-CA) - clients must re-fetch cert.pem"
     mv -f "$TLS_KEY" "$TLS_KEY.old"; mv -f "$TLS_CERT" "$TLS_CERT.old" 2>/dev/null || true
 fi
 install -d -m 0755 "$(dirname "$TLS_KEY")"
@@ -74,6 +76,8 @@ if [ ! -s "$TLS_KEY" ]; then
     done
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -sha384 -nodes -days 3650 \
         -subj "/CN=fcvmd $(hostname)" -addext "subjectAltName=$SAN" \
+        -addext "basicConstraints=critical,CA:FALSE" -addext "keyUsage=critical,digitalSignature" \
+        -addext "extendedKeyUsage=serverAuth" \
         -keyout "$TLS_KEY" -out "$TLS_CERT" 2>/dev/null
     echo "generated self-signed ECDSA P-384 TLS cert ($SAN)"
 fi
