@@ -59,8 +59,9 @@ enum Cmd {
         wait: u64,
     },
     /// Fetch credentials (waits until running) and cache them locally
+    /// Fetch credentials and save them to ~/.local/share/fcvm/ssh (all running VMs if none given)
     Creds {
-        vm: String,
+        vm: Option<String>,
         #[arg(long, default_value_t = 300)]
         wait: u64,
         /// Include the private key in --json output
@@ -72,6 +73,21 @@ enum Cmd {
         vm: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// scp with fcvm's ssh config and agent; VM names/ids work as hosts: `fcvm scp -r src web:` (all args passed through)
+    Scp {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<String>,
+    },
+    /// rsync over fcvm's ssh config and agent: `fcvm rsync -av src/ web:src/` (needs rsync in the VM)
+    Rsync {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<String>,
+    },
+    /// fcvm's own ssh-agent holding the saved VM keys (start|status|env|stop; default start)
+    Agent {
+        #[command(subcommand)]
+        cmd: Option<AgentCmd>,
     },
     /// Print ssh_config for cached VMs (or one VM); the same is kept in ~/.local/share/fcvm/ssh_config
     SshConfig { vm: Option<String> },
@@ -147,6 +163,22 @@ enum Cmd {
     Transfer { vm: String, client: String },
     /// Show the resolved configuration
     Config,
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Start the agent if needed and load all saved VM keys
+    Start {
+        /// Drop keys from the agent after this long (90s, 15m, 8h, 1d); applies to a new agent
+        #[arg(long)]
+        lifetime: Option<String>,
+    },
+    /// Show whether the agent runs and which VM keys it holds
+    Status,
+    /// Print shell commands that point SSH_AUTH_SOCK at the agent: eval "$(fcvm agent env)"
+    Env,
+    /// Stop the agent
+    Stop,
 }
 
 #[derive(Subcommand)]
@@ -321,11 +353,66 @@ fn cached_json(c: &cache::Cached, creds: Option<&fcvm_core::Credentials>, show_k
 fn print_ready(c: &cache::Cached) {
     println!("ssh:       fcvm ssh {}", c.vm_id);
     println!(
+        "copy:      fcvm scp FILE {}:   |   fcvm rsync -a DIR/ {}:DIR/",
+        c.vm_id, c.vm_id
+    );
+    println!(
         "plain ssh: ssh -F {} {}",
         cache::ssh_config_path().display(),
         c.vm_id
     );
-    println!("key:       {}", c.key_path().display());
+}
+
+/// A cached VM by id/name, fetching and saving its credentials from the server if needed.
+fn cached_or_fetch(g: &Global, vm: &str, wait: u64) -> Result<cache::Cached> {
+    if let Some(c) = cache::find(vm) {
+        return Ok(c);
+    }
+    let api = api(g)?;
+    let id = api.resolve(vm)?;
+    let creds = api.credentials(&id, wait)?;
+    let name = api
+        .get(&id, 0)
+        .map(|v| v.name().to_string())
+        .unwrap_or_default();
+    cache::save(&creds, &name)
+}
+
+/// For scp/rsync passthrough: rewrite `[user@]VM:path` arguments to the VM's Host alias (its id),
+/// fetching credentials for VMs not saved yet. Arguments whose host is not a VM are left alone.
+fn rewrite_remote_args(g: &Global, args: &[String]) -> Result<(Vec<String>, Vec<cache::Cached>)> {
+    let mut out = vec![];
+    let mut vms: Vec<cache::Cached> = vec![];
+    for a in args {
+        let Some((s, e)) = cache::remote_host_of(a) else {
+            out.push(a.clone());
+            continue;
+        };
+        let host = &a[s..e];
+        let c = match cache::find(host) {
+            Some(c) => Some(c),
+            None => match cached_or_fetch(g, host, 60) {
+                Ok(c) => Some(c),
+                // a VM id that cannot be fetched is an error; anything else may be a real host
+                Err(err) if fcvm_core::is_vm_id(host) => return Err(err),
+                Err(_) => None,
+            },
+        };
+        match c {
+            Some(c) => {
+                out.push(format!("{}{}{}", &a[..s], c.vm_id, &a[e..]));
+                if !vms.iter().any(|v| v.vm_id == c.vm_id) {
+                    vms.push(c);
+                }
+            }
+            None => out.push(a.clone()),
+        }
+    }
+    Ok((out, vms))
+}
+
+fn exit_with(status: std::process::ExitStatus) -> ExitCode {
+    ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8)
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
@@ -425,7 +512,40 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::from(3));
             }
         }
-        Cmd::Creds { vm, wait, show_key } => {
+        Cmd::Creds {
+            vm: None, show_key, ..
+        } => {
+            let api = api(g)?;
+            let mut saved = vec![];
+            for v in api.list()?.into_iter().filter(|v| v.status == "running") {
+                let creds = api.credentials(&v.id, 0)?;
+                let c = cache::save(&creds, v.name())?;
+                if !g.json {
+                    println!(
+                        "saved {}{}",
+                        v.id,
+                        if v.name().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", v.name())
+                        }
+                    );
+                }
+                saved.push(cached_json(&c, Some(&creds), show_key));
+            }
+            if g.json {
+                print_json(&json!({"saved": saved}));
+            } else if saved.is_empty() {
+                println!("no running VMs");
+            } else {
+                println!("in {}", cache::ssh_dir().display());
+            }
+        }
+        Cmd::Creds {
+            vm: Some(vm),
+            wait,
+            show_key,
+        } => {
             let api = api(g)?;
             let id = api.resolve(&vm)?;
             let creds = api.credentials(&id, wait)?;
@@ -440,20 +560,116 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 print_ready(&c);
             }
         }
-        Cmd::Ssh { vm, args } => {
-            let c = match cache::find(&vm) {
-                Some(c) => c,
-                None => {
-                    let api = api(g)?;
-                    let id = api.resolve(&vm)?;
-                    let creds = api.credentials(&id, 300)?;
-                    let name = api
-                        .get(&id, 0)
-                        .map(|v| v.name().to_string())
-                        .unwrap_or_default();
-                    cache::save(&creds, &name)?
+        Cmd::Scp { args } => {
+            let (args, vms) = rewrite_remote_args(g, &args)?;
+            cache::agent_ensure(&vms);
+            let err = Command::new("scp")
+                .arg("-F")
+                .arg(cache::ssh_config_path())
+                .args(&args)
+                .exec();
+            return Err(Error::msg(format!("failed to exec scp: {err}")));
+        }
+        Cmd::Rsync { args } => {
+            let (args, vms) = rewrite_remote_args(g, &args)?;
+            cache::agent_ensure(&vms);
+            // rsync splits -e on spaces and honours quotes
+            let rsh = format!("ssh -F \"{}\"", cache::ssh_config_path().display());
+            let st = Command::new("rsync")
+                .arg("-e")
+                .arg(rsh)
+                .args(&args)
+                .status()
+                .map_err(|e| Error::msg(format!("cannot run rsync: {e}")))?;
+            if matches!(st.code(), Some(12) | Some(127)) && !vms.is_empty() {
+                eprintln!(
+                    "fcvm: if rsync is missing in the VM: fcvm ssh {} sudo apt-get install -y rsync",
+                    vms[0].vm_id
+                );
+            }
+            return Ok(exit_with(st));
+        }
+        Cmd::Agent { cmd } => match cmd.unwrap_or(AgentCmd::Start { lifetime: None }) {
+            AgentCmd::Start { lifetime } => {
+                let secs = lifetime
+                    .map(|t| parse_duration(&t))
+                    .transpose()
+                    .map_err(Error::msg)?;
+                let started = cache::agent_start(secs)?;
+                let mut added = 0;
+                for c in cache::all() {
+                    if cache::agent_add(&c)? {
+                        added += 1;
+                    }
                 }
-            };
+                if g.json {
+                    print_json(
+                        &json!({"socket": cache::agent_socket(), "started": started, "added": added}),
+                    );
+                } else {
+                    println!(
+                        "fcvm agent {} at {}; {added} key(s) added, {} saved VM(s)",
+                        if started { "started" } else { "running" },
+                        cache::agent_socket().display(),
+                        cache::all().len()
+                    );
+                    println!("fcvm ssh/scp/rsync use it automatically; for other tools: eval \"$(fcvm agent env)\"");
+                }
+            }
+            AgentCmd::Status => {
+                let alive = cache::agent_alive();
+                let keys: Vec<String> = if alive {
+                    cache::all()
+                        .into_iter()
+                        .filter(cache::agent_has)
+                        .map(|c| c.vm_id)
+                        .collect()
+                } else {
+                    vec![]
+                };
+                if g.json {
+                    print_json(
+                        &json!({"running": alive, "socket": cache::agent_socket(), "vms": keys}),
+                    );
+                } else if alive {
+                    println!(
+                        "running at {}; keys for: {}",
+                        cache::agent_socket().display(),
+                        if keys.is_empty() {
+                            "none".to_string()
+                        } else {
+                            keys.join(" ")
+                        }
+                    );
+                } else {
+                    println!("not running (fcvm agent start)");
+                    return Ok(ExitCode::from(1));
+                }
+            }
+            AgentCmd::Env => {
+                println!(
+                    "SSH_AUTH_SOCK='{}'; export SSH_AUTH_SOCK;",
+                    cache::agent_socket()
+                        .display()
+                        .to_string()
+                        .replace('\'', "'\\''")
+                );
+            }
+            AgentCmd::Stop => {
+                let stopped = cache::agent_stop()?;
+                println!(
+                    "{}",
+                    if stopped {
+                        "fcvm agent stopped"
+                    } else {
+                        "fcvm agent was not running"
+                    }
+                );
+            }
+        },
+        Cmd::Ssh { vm, args } => {
+            let c = cached_or_fetch(g, &vm, 300)?;
+            cache::agent_ensure(std::slice::from_ref(&c));
             // clap swallows a `--` placed directly after the VM; recover it from the raw argv so
             // `fcvm ssh vm -- -cmd` still means "remote command"
             let raw: Vec<String> = std::env::args().collect();

@@ -922,6 +922,7 @@ fn run(mut terminal: DefaultTerminal, mut app: App, rx: Receiver<Msg>) -> std::i
                 "connecting to {} ({}:{})... exit the shell to return to fcvm-tui",
                 c.vm_id, c.host, c.port
             );
+            cache::agent_ensure(std::slice::from_ref(&c));
             let st = Command::new("ssh")
                 .args(cache::ssh_args(&c, &[], &[]))
                 .status();
