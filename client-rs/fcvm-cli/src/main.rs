@@ -3,8 +3,8 @@
 
 use clap::{Args, Parser, Subcommand};
 use fcvm_core::{
-    cache, config, human_duration, Api, Config, CreateOutcome, CreateRequest, Error, Overrides,
-    Result, Vm,
+    cache, config, human_duration, parse_duration, Api, Config, CreateOutcome, CreateRequest,
+    EgressGrant, EgressInfo, Error, GrantRequest, Overrides, Result, Vm,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -91,6 +91,29 @@ enum Cmd {
     /// Delete a VM and its local cached credentials
     #[command(alias = "rm")]
     Delete { vms: Vec<String> },
+    /// Allow a VM to connect to LAN addresses: `fcvm allow vm 10.0.0.5:445 10.0.0.9:5353/udp`.
+    /// Without targets (on a terminal), prompts for them
+    Allow {
+        vm: String,
+        /// IP:PORT, IP:LOW-HIGH, optionally /tcp (default) or /udp
+        targets: Vec<String>,
+        /// Revoke automatically after this long (90s, 15m, 2h, 1d)
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Free-text note stored with the grant
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Revoke LAN grants by id or target (`g-1a2b3c4d`, `10.0.0.5:445`), or all with --all
+    Revoke {
+        vm: String,
+        grants: Vec<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show a VM's network access: LAN grants, policy and grantable networks
+    #[command(alias = "rules")]
+    Grants { vm: String },
     /// List available images
     Images,
     /// Save the API token (read from stdin) and optionally the server URL
@@ -285,6 +308,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 if let Some(e) = &v.error {
                     println!("error: {e}");
                 }
+                for gr in &v.egress {
+                    println!("lan grant: {}", grant_line(gr));
+                }
             }
             if v.status == "failed" {
                 return Ok(ExitCode::from(3));
@@ -396,6 +422,100 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 print_json(&json!({"vms": out}));
             }
         }
+        Cmd::Allow {
+            vm,
+            targets,
+            ttl,
+            note,
+        } => {
+            let api = api(g)?;
+            let id = api.resolve(&vm)?;
+            let ttl = ttl
+                .map(|t| parse_duration(&t))
+                .transpose()
+                .map_err(Error::msg)?;
+            let mut reqs = vec![];
+            for t in &targets {
+                reqs.push(GrantRequest::parse(t).map_err(Error::msg)?);
+            }
+            if targets.is_empty() {
+                if !io::stdin().is_terminal() || g.json {
+                    return Err(Error::msg(
+                        "usage: fcvm allow <vm> IP:PORT[/udp]... [--ttl 1h] [--note TEXT]",
+                    ));
+                }
+                for t in prompt_targets(&api, &id)? {
+                    reqs.push(GrantRequest::parse(&t).map_err(Error::msg)?);
+                }
+            }
+            let mut granted = vec![];
+            let mut last = None;
+            for mut r in reqs {
+                r.ttl_seconds = ttl;
+                r.note = note.clone().unwrap_or_default();
+                let (grant, info) = api.grant(&id, &r)?;
+                if !g.json {
+                    println!("allowed  {}", grant_line(&grant));
+                }
+                granted.push(grant);
+                last = Some(info);
+            }
+            if g.json {
+                print_json(&json!({"granted": granted, "egress": last}));
+            }
+        }
+        Cmd::Revoke { vm, grants, all } => {
+            let api = api(g)?;
+            let id = api.resolve(&vm)?;
+            let info = if all {
+                if !grants.is_empty() {
+                    return Err(Error::msg("give grant ids/targets or --all, not both"));
+                }
+                api.revoke(&id, None)?
+            } else {
+                if grants.is_empty() {
+                    return Err(Error::msg(
+                        "usage: fcvm revoke <vm> <grant-id|IP:PORT[/udp]>... | --all",
+                    ));
+                }
+                let current = api.egress(&id)?;
+                let mut info = current.clone();
+                for spec in &grants {
+                    let hit = current.grants.iter().find(|x| {
+                        &x.id == spec
+                            || GrantRequest::parse(spec).is_ok_and(|r| {
+                                (r.dest.as_str(), r.ports.as_str(), r.proto.as_str())
+                                    == (x.dest.as_str(), x.ports.as_str(), x.proto.as_str())
+                            })
+                    });
+                    let hit = hit.ok_or_else(|| {
+                        Error::msg(format!(
+                            "{id} has no grant matching '{spec}' (see `fcvm grants {vm}`)"
+                        ))
+                    })?;
+                    info = api.revoke(&id, Some(&hit.id))?;
+                    if !g.json {
+                        println!("revoked  {}", grant_line(hit));
+                    }
+                }
+                info
+            };
+            if g.json {
+                print_json(&json!({"egress": info}));
+            } else if all {
+                println!("all grants of {id} revoked");
+            }
+        }
+        Cmd::Grants { vm } => {
+            let api = api(g)?;
+            let id = api.resolve(&vm)?;
+            let info = api.egress(&id)?;
+            if g.json {
+                print_json(&json!({"egress": info}));
+            } else {
+                print_egress(&info);
+            }
+        }
         Cmd::Images => {
             let im = api(g)?.images()?;
             if g.json {
@@ -458,6 +578,69 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn grant_line(g: &EgressGrant) -> String {
+    let exp = match g.expires_in_secs() {
+        Some(s) if s > 0 => format!("expires in {}", human_duration(s as u64)),
+        Some(_) => "expiring".into(),
+        None => "until revoked".into(),
+    };
+    format!("{:<12} {:<28} {:<20} {}", g.id, g.target(), exp, g.note)
+}
+
+fn print_egress(info: &EgressInfo) {
+    let policy = |k: &str| info.policy.get(k).map(String::as_str).unwrap_or("?");
+    println!(
+        "{} ({}): internet {}, private networks {}",
+        info.vm_id,
+        info.guest_ip.as_deref().unwrap_or("-"),
+        policy("internet"),
+        if policy("private") == "grants" {
+            "only through grants"
+        } else {
+            "open"
+        }
+    );
+    println!(
+        "grantable: {}   ({} of {} grants used)",
+        if info.grantable.is_empty() {
+            "none".to_string()
+        } else {
+            info.grantable.join(", ")
+        },
+        info.grants.len(),
+        info.max_grants
+    );
+    if info.grants.is_empty() {
+        println!("no grants");
+    } else {
+        println!("{:<12} {:<28} {:<20} NOTE", "ID", "TARGET", "EXPIRES");
+        for g in &info.grants {
+            println!("{}", grant_line(g));
+        }
+    }
+}
+
+/// Interactive `fcvm allow <vm>`: show current access, then read targets until an empty line.
+fn prompt_targets(api: &Api, id: &str) -> Result<Vec<String>> {
+    print_egress(&api.egress(id)?);
+    eprintln!("\nenter targets as IP:PORT, IP:LOW-HIGH, optionally /udp; empty line to finish");
+    let mut out = vec![];
+    let stdin = io::stdin();
+    loop {
+        eprint!("allow> ");
+        io::stderr().flush().ok();
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 || line.trim().is_empty() {
+            break;
+        }
+        match GrantRequest::parse(&line) {
+            Ok(_) => out.push(line.trim().to_string()),
+            Err(e) => eprintln!("  {e}"),
+        }
+    }
+    Ok(out)
 }
 
 fn read_token() -> Result<String> {
