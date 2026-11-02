@@ -21,6 +21,15 @@ API (all /v1 routes need `Authorization: Bearer <token>`):
   GET    /v1/vms/{id}/egress              egress grants, policy and grantable networks
   POST   /v1/vms/{id}/egress              {"dest","ports","proto","ttl_seconds","note"}: allow a LAN ip:port
   DELETE /v1/vms/{id}/egress[/{grant_id}] revoke one grant, or all
+  GET    /v1/whoami                       {"role": "admin"} or {"role": "client", "client": {...}}
+  admin token only:
+  GET    /v1/clients                      registered client computers
+  POST   /v1/clients                      {"name", "replace"}: register a client, returns its token once
+  DELETE /v1/clients/{id|name}[?delete_vms=1]
+  POST   /v1/vms/{id}/owner               {"client": id|name|null}: transfer a VM (null = admin)
+
+Authorization: the admin token (TOKEN_FILE) sees and manages everything. Each client token
+sees only the VMs created with it; other VMs answer 404 as if they did not exist.
 """
 import hashlib
 import hmac
@@ -46,6 +55,9 @@ ID_RE = re.compile(r"^vm-[0-9a-f]{10}$")
 IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{0,64}$")
 GRANT_ID_RE = re.compile(r"^g-[0-9a-f]{8}$")
+CLIENT_ID_RE = re.compile(r"^c-[0-9a-f]{8}$")
+CLIENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+ADMIN = {"role": "admin"}
 PORTS_RE = re.compile(r"^([1-9][0-9]{0,4})(?:-([1-9][0-9]{0,4}))?$")
 
 
@@ -108,6 +120,7 @@ class Config:
         self.egress_grant_nets = c.get("EGRESS_GRANT_NETS", "lan")
         self.egress_max = g("EGRESS_MAX_GRANTS_PER_VM", 32)
         self.egress_file = os.path.join(self.state_dir, "egress", "rules")
+        self.clients_file = os.path.join(self.state_dir, "clients.json")
 
 
 class ApiError(Exception):
@@ -120,7 +133,7 @@ class RateLimiter:
     """Per-client-IP protections for the API.
 
     * failed auth: after AUTH_FAIL_LIMIT failures within AUTH_FAIL_WINDOW, further *invalid* requests
-      from that IP get 429 without a token check. Requests carrying the valid token are never blocked
+      from that IP get 429 without a token check. Requests carrying a valid (admin or client) token are never blocked
       by failures (other agents behind the same NAT must keep working); with a 256-bit token this
       limiter is about noise/CPU, not guessability.
     * request budget: token bucket per IP (REQ_RATE_PER_SEC, burst REQ_BURST) for authenticated calls.
@@ -190,12 +203,99 @@ class RateLimiter:
                 del self.buckets[ip]
 
 
+class Clients:
+    """Client computers, each with its own API token. Only SHA-256 hashes of tokens are stored
+    (clients.json in the state dir, 0600); the token is shown once when the client is created."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.by_id = {}
+        self.dirty = False
+        try:
+            with open(path) as f:
+                for c in json.load(f).get("clients", []):
+                    self.by_id[c["id"]] = c
+        except FileNotFoundError:
+            pass
+        self.by_hash = {c["token_sha256"]: c for c in self.by_id.values()}
+
+    @staticmethod
+    def public(c):
+        return {k: c.get(k) for k in ("id", "name", "created_at", "last_used_at", "last_ip")}
+
+    def _save(self):
+        tmp = self.path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"clients": sorted(self.by_id.values(), key=lambda c: c["created_at"])}, f, indent=1)
+        os.replace(tmp, self.path)
+        self.dirty = False
+
+    def lookup(self, token, ip):
+        """Client for a presented token (or None). The dict lookup is on a SHA-256 of the token,
+        so its timing reveals nothing useful about valid tokens."""
+        h = hashlib.sha256(token.encode()).hexdigest()
+        with self.lock:
+            c = self.by_hash.get(h)
+            if c:
+                now = time.time()
+                if now - (c.get("last_used_at") or 0) > 60 or c.get("last_ip") != ip:
+                    c["last_used_at"], c["last_ip"] = now, ip
+                    self.dirty = True
+            return c
+
+    def find(self, ident):
+        with self.lock:
+            if ident in self.by_id:
+                return self.by_id[ident]
+            return next((c for c in self.by_id.values() if c["name"] == ident), None)
+
+    def name_of(self, cid):
+        c = self.by_id.get(cid)
+        return c["name"] if c else None
+
+    def add(self, name, replace=False):
+        if not isinstance(name, str) or not CLIENT_NAME_RE.match(name):
+            raise ApiError(400, "client name must match [a-z0-9][a-z0-9._-]{0,31}")
+        token = "fcvmc_" + secrets.token_hex(32)
+        h = hashlib.sha256(token.encode()).hexdigest()
+        with self.lock:
+            c = next((x for x in self.by_id.values() if x["name"] == name), None)
+            if c and not replace:
+                raise ApiError(409, f"client {name!r} exists; pass replace=true to issue it a new token "
+                                    "(the old one stops working)")
+            if c:
+                del self.by_hash[c["token_sha256"]]
+                c["token_sha256"] = h
+                c["rotated_at"] = time.time()
+            else:
+                c = {"id": "c-" + secrets.token_hex(4), "name": name, "token_sha256": h,
+                     "created_at": time.time(), "last_used_at": None, "last_ip": None}
+                self.by_id[c["id"]] = c
+            self.by_hash[h] = c
+            self._save()
+        return c, token
+
+    def remove(self, cid):
+        with self.lock:
+            c = self.by_id.pop(cid)
+            self.by_hash.pop(c["token_sha256"], None)
+            self._save()
+
+    def flush(self):
+        with self.lock:
+            if self.dirty:
+                self._save()
+
+
 class Manager:
     PERSIST = ("id", "name", "status", "desired", "image", "vcpus", "mem_mib", "disk_gib", "user",
-               "slot", "created_at", "ready_at", "expires_at", "error", "boot_seconds", "egress")
+               "slot", "created_at", "ready_at", "expires_at", "error", "boot_seconds", "egress", "owner")
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self.clients = Clients(cfg.clients_file)
         self.lock = threading.RLock()
         self.cond = threading.Condition(self.lock)
         self.vms = {}
@@ -342,7 +442,63 @@ class Manager:
             out["ssh_port"] = self.cfg.ssh_port_base + vm["slot"]
             out["guest_ip"] = f"{self.cfg.subnet_prefix}.{self.cfg.slot_ip_offset + vm['slot']}"
         out["credentials_ready"] = vm["status"] == "running"
+        owner = vm.get("owner")
+        out["owner_name"] = (self.clients.name_of(owner) or f"{owner} (removed)") if owner else "admin"
         return out
+
+    # ---------- ownership ----------
+    @staticmethod
+    def can_see(who, vm):
+        return who["role"] == "admin" or vm.get("owner") == who["client"]["id"]
+
+    def get_for(self, vid, who):
+        """The VM if `who` may see it; otherwise 404, exactly like a VM that does not exist."""
+        vm = self.get(vid)
+        if not self.can_see(who, vm):
+            raise ApiError(404, "no such vm")
+        return vm
+
+    def visible(self, who):
+        with self.lock:
+            return [self.public(v) for v in self.vms.values() if self.can_see(who, v)]
+
+    def transfer(self, vid, target):
+        vm = self.get(vid)
+        if target in (None, "", "admin"):
+            owner = None
+        else:
+            c = self.clients.find(target) if isinstance(target, str) else None
+            if not c:
+                raise ApiError(400, f"no client {target!r}")
+            owner = c["id"]
+        self.update(vm, owner=owner)
+        log(f"{vid}: owner -> {owner or 'admin'}")
+        return vm
+
+    def remove_client(self, ident, delete_vms=False):
+        c = self.clients.find(ident)
+        if not c:
+            raise ApiError(404, "no such client")
+        with self.lock:
+            owned = [v["id"] for v in self.vms.values() if v.get("owner") == c["id"] and v["status"] != "deleting"]
+        if owned and not delete_vms:
+            raise ApiError(409, f"client {c['name']} owns {len(owned)} VM(s) {owned}; transfer them, "
+                                "or pass delete_vms=1")
+        self.clients.remove(c["id"])
+        for vid in owned:
+            self.delete(vid)
+        log(f"client {c['id']} ({c['name']}) removed" + (f", deleting {len(owned)} VM(s)" if owned else ""))
+        return {"client": Clients.public(c), "deleted_vms": owned}
+
+    def client_list(self):
+        with self.lock:
+            counts = {}
+            for v in self.vms.values():
+                counts[v.get("owner")] = counts.get(v.get("owner"), 0) + 1
+        with self.clients.lock:
+            cs = sorted(self.clients.by_id.values(), key=lambda c: c["created_at"])
+            return {"clients": [dict(Clients.public(c), vms=counts.get(c["id"], 0)) for c in cs],
+                    "admin_vms": counts.get(None, 0)}
 
     def get(self, vid):
         with self.lock:
@@ -373,7 +529,7 @@ class Manager:
         return out
 
     # ---------- operations ----------
-    def create(self, req):
+    def create(self, req, owner=None):
         if not isinstance(req, dict):
             raise ApiError(400, "body must be a JSON object")
         unknown = set(req) - {"image", "vcpus", "mem_mib", "disk_gib", "ttl_seconds", "name"}
@@ -415,7 +571,7 @@ class Manager:
             vm = dict(id=vid, name=name, status="queued", desired="running", image=image,
                       user=self.cfg.guest_user, slot=free[0], created_at=now, ready_at=None,
                       expires_at=(now + ttl) if ttl else None, error=None, boot_seconds=None,
-                      egress=[], **vals)
+                      egress=[], owner=owner, **vals)
             d = self.vm_dir(vid)
             os.makedirs(d, mode=0o700)
             with open(os.path.join(d, "params.env"), "w") as f:
@@ -424,7 +580,7 @@ class Manager:
             self.vms[vid] = vm
             self.save(vm)
             self.cond.notify_all()
-        log(f"{vid}: queued create {image} {vals} slot={vm['slot']}")
+        log(f"{vid}: queued create {image} {vals} slot={vm['slot']} owner={owner or 'admin'}")
         self.submit(self._create, vm)
         return vm
 
@@ -813,6 +969,7 @@ class Manager:
                 now = time.time()
                 with self.lock:
                     vms = list(self.vms.values())
+                self.clients.flush()
                 expired = [(vm["id"], g["id"]) for vm in vms for g in vm.get("egress") or []
                            if g.get("expires_at") and now > g["expires_at"]]
                 if expired or (self.egress_dirty and time.monotonic() >= self.egress_retry_at):
@@ -912,9 +1069,20 @@ def make_handler(mgr, expected_auth, limiter):
                 return self.send_bytes(200, data, "application/octet-stream", name)
             raise ApiError(404, "not found")
 
-        def authorized(self):
+        def principal(self):
+            """ADMIN, {"role": "client", "client": {...}}, or None (invalid token)."""
             got = self.headers.get("Authorization", "")
-            return hmac.compare_digest(got.encode(), expected_auth.encode())
+            if hmac.compare_digest(got.encode(), expected_auth.encode()):
+                return ADMIN
+            if got[:7].lower() == "bearer " and got[7:].startswith("fcvmc_"):
+                c = mgr.clients.lookup(got[7:].strip(), self.client_address[0])
+                if c:
+                    return {"role": "client", "client": Clients.public(c)}
+            return None
+
+        def require_admin(self, who):
+            if who["role"] != "admin":
+                raise ApiError(403, "this needs the admin token")
 
         def too_many(self, retry_after, why):
             body = (json.dumps({"error": f"rate limited: {why}", "retry_after": retry_after}) + "\n").encode()
@@ -954,7 +1122,8 @@ def make_handler(mgr, expected_auth, limiter):
                         return self.too_many(wait_s, "request rate")
                     return self.serve_client(parts)
                 ip = self.client_address[0]
-                if not self.authorized():
+                who = self.principal()
+                if who is None:
                     wait_s = limiter.blocked_for_failures(ip)
                     if wait_s:
                         return self.too_many(wait_s, "too many failed authentication attempts")
@@ -970,11 +1139,28 @@ def make_handler(mgr, expected_auth, limiter):
                 parts = parts[1:]
                 if parts == ["images"] and method == "GET":
                     return self.send_json(200, {"images": mgr.images(), "default": mgr.cfg.default_image})
+                if parts == ["whoami"] and method == "GET":
+                    return self.send_json(200, who)
+                if parts[:1] == ["clients"]:
+                    self.require_admin(who)
+                    if parts == ["clients"] and method == "GET":
+                        return self.send_json(200, mgr.client_list())
+                    if parts == ["clients"] and method == "POST":
+                        b = self.body()
+                        if not isinstance(b, dict) or set(b) - {"name", "replace"}:
+                            raise ApiError(400, 'body: {"name": ..., "replace": false}')
+                        c, token = mgr.clients.add(b.get("name"), bool(b.get("replace")))
+                        replaced = bool(c.get("rotated_at")) and bool(b.get("replace"))
+                        log(f"client {c['id']} ({c['name']}) {'token replaced' if replaced else 'registered'}")
+                        return self.send_json(200 if replaced else 201,
+                                              {"client": Clients.public(c), "token": token, "replaced": replaced})
+                    if len(parts) == 2 and method == "DELETE":
+                        return self.send_json(200, mgr.remove_client(parts[1], q.get("delete_vms", ["0"])[0] == "1"))
+                    raise ApiError(404, "not found")
                 if parts == ["vms"] and method == "GET":
-                    with mgr.lock:
-                        return self.send_json(200, {"vms": [mgr.public(v) for v in mgr.vms.values()]})
+                    return self.send_json(200, {"vms": mgr.visible(who)})
                 if parts == ["vms"] and method == "POST":
-                    vm = mgr.create(self.body())
+                    vm = mgr.create(self.body(), None if who["role"] == "admin" else who["client"]["id"])
                     if wait > 0:
                         vm = mgr.wait_for(vm["id"], wait, lambda v: v["status"] not in TRANSITIONAL)
                         if vm and vm["status"] == "running":
@@ -987,6 +1173,13 @@ def make_handler(mgr, expected_auth, limiter):
                     if not ID_RE.match(vid):
                         raise ApiError(404, "no such vm")
                     rest = parts[2:]
+                    mgr.get_for(vid, who)  # 404 for VMs of other clients
+                    if rest == ["owner"] and method == "POST":
+                        self.require_admin(who)
+                        b = self.body()
+                        if not isinstance(b, dict) or set(b) != {"client"}:
+                            raise ApiError(400, 'body: {"client": <id|name|null>}')
+                        return self.send_json(200, {"vm": mgr.public(mgr.transfer(vid, b["client"]))})
                     if rest == [] and method == "GET":
                         mgr.get(vid)
                         vm = mgr.wait_for(vid, wait, lambda v: v["status"] not in TRANSITIONAL) if wait > 0 else mgr.get(vid)
