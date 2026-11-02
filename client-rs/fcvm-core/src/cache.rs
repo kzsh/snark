@@ -241,18 +241,37 @@ pub fn ssh_args(c: &Cached, opts: &[String], cmd: &[String]) -> Vec<String> {
     a
 }
 
-/// Split user args for `fcvm ssh <vm> ...`:
-///   `cmd...`              -> remote command
-///   `-opts...`            -> ssh options (first arg starts with '-')
-///   `-opts... -- cmd...`  -> ssh options, then remote command
+/// ssh options that take a value (from ssh(1)); all other option letters are flags.
+const SSH_VALUE_OPTS: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+
+/// Split user args for `fcvm ssh <vm> ...` into (ssh options, remote command), the way ssh
+/// itself parses them: options come first (`-v`, `-tt`, `-L 8080:localhost:80`, `-oX=y`), and the
+/// command starts at the first argument that is not an option or an option's value. `--` ends the
+/// options explicitly.
 pub fn split_ssh_args(args: &[String]) -> (Vec<String>, Vec<String>) {
-    if let Some(i) = args.iter().position(|a| a == "--") {
-        (args[..i].to_vec(), args[i + 1..].to_vec())
-    } else if args.first().is_some_and(|a| a.starts_with('-')) {
-        (args.to_vec(), vec![])
-    } else {
-        (vec![], args.to_vec())
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            return (args[..i].to_vec(), args[i + 1..].to_vec());
+        }
+        if !a.starts_with('-') || a == "-" {
+            break;
+        }
+        // walk the flag cluster; a value option either has its value attached or takes the next arg
+        let flags = &a[1..];
+        for (pos, ch) in flags.char_indices() {
+            if SSH_VALUE_OPTS.contains(ch) {
+                if pos + ch.len_utf8() == flags.len() {
+                    i += 1; // value is the next argument
+                }
+                break;
+            }
+        }
+        i += 1;
     }
+    let i = i.min(args.len());
+    (args[..i].to_vec(), args[i..].to_vec())
 }
 
 fn q(p: &Path) -> String {

@@ -399,6 +399,26 @@ mod tests {
             (v(&["-o", "X=1"]), v(&["ls", "-l"]))
         );
         assert_eq!(split(&v(&["--", "ls"])), (v(&[]), v(&["ls"])));
+        assert_eq!(
+            split(&v(&["-o", "ControlPath=none", "echo", "hi"])),
+            (v(&["-o", "ControlPath=none"]), v(&["echo", "hi"]))
+        );
+        assert_eq!(
+            split(&v(&["-tt", "-L", "8080:localhost:80", "-vp22", "htop"])),
+            (
+                v(&["-tt", "-L", "8080:localhost:80", "-vp22"]),
+                v(&["htop"])
+            )
+        );
+        assert_eq!(
+            split(&v(&["-oLogLevel=ERROR", "ls", "-l"])),
+            (v(&["-oLogLevel=ERROR"]), v(&["ls", "-l"]))
+        );
+        assert_eq!(
+            split(&v(&["-N", "-L", "1:h:2"])),
+            (v(&["-N", "-L", "1:h:2"]), v(&[]))
+        );
+        assert_eq!(split(&v(&["-o"])), (v(&["-o"]), v(&[])));
     }
 
     #[test]
