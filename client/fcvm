@@ -1,6 +1,9 @@
 #!/bin/bash
 # fcvm - client for the fcvmd microVM API.
-#   export FCVM_URL=https://192.0.2.10:8443 FCVM_TOKEN=<token> [FCVM_CACERT=fcvmd-ca.pem | FCVM_INSECURE=1]
+#   install: curl -fsSL https://<server>:8443/fcvm -o ~/.local/bin/fcvm && chmod +x ~/.local/bin/fcvm
+#   auth:    export FCVM_TOKEN=<token>   (or put it in ~/.config/fcvm/token, mode 600)
+#   server:  FCVM_URL defaults to the server this copy was downloaded from; override with FCVM_URL=...
+#            self-signed server: FCVM_CACERT=cert.pem (or FCVM_INSECURE=1)
 #   fcvm create [vcpus] [mem_mib] [disk_gib] [ttl_seconds]   # waits, saves ./<id>.key + ./<id>.known_hosts
 #   fcvm create-async [...]          # returns immediately with job/vm id
 #   fcvm status <id> [wait_seconds]  # long-polls while provisioning
@@ -8,7 +11,17 @@
 #   fcvm ssh <id> [cmd...]           # ssh using saved files (connection is multiplexed/reused for 10 min)
 #   fcvm list | images | console <id> | start <id> | stop <id> | delete <id>
 set -euo pipefail
-: "${FCVM_URL:?set FCVM_URL}" "${FCVM_TOKEN:?set FCVM_TOKEN}"
+usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; }
+FCVM_DEFAULT_URL="__FCVM_DEFAULT_URL__"   # filled in by the server when downloaded from /fcvm
+cmd=${1:-help}; shift || true
+case "$cmd" in help|-h|--help) usage; exit 0 ;; esac
+if [ -z "${FCVM_URL:-}" ]; then
+    case "$FCVM_DEFAULT_URL" in __*) echo "set FCVM_URL (e.g. https://snark.example.com:8443)" >&2; exit 1 ;; esac
+    FCVM_URL=$FCVM_DEFAULT_URL
+fi
+TOKEN_FILE=${FCVM_TOKEN_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/fcvm/token}
+if [ -z "${FCVM_TOKEN:-}" ] && [ -r "$TOKEN_FILE" ]; then FCVM_TOKEN=$(tr -d '[:space:]' < "$TOKEN_FILE"); fi
+: "${FCVM_TOKEN:?set FCVM_TOKEN or write it to $TOKEN_FILE}"
 CURL=(curl -sS --fail-with-body -H "Authorization: Bearer $FCVM_TOKEN")
 [ -n "${FCVM_CACERT:-}" ] && CURL+=(--cacert "$FCVM_CACERT")
 [ "${FCVM_INSECURE:-0}" = 1 ] && CURL+=(-k)
@@ -26,7 +39,6 @@ save_creds() { # json on stdin
     echo "ssh -i $id.key -o UserKnownHostsFile=$id.known_hosts -o StrictHostKeyChecking=yes -p $(jq -r .port <<<"$j") $(jq -r .user <<<"$j")@$(jq -r .host <<<"$j")"
 }
 
-cmd=${1:-help}; shift || true
 case "$cmd" in
     create)
         r=$("${CURL[@]}" -H 'Content-Type: application/json' -d "$(body "$@")" "$FCVM_URL/v1/vms?wait=300")
@@ -45,5 +57,6 @@ case "$cmd" in
     console) "${CURL[@]}" "$FCVM_URL/v1/vms/$1/console" ;;
     start|stop) "${CURL[@]}" -X POST "$FCVM_URL/v1/vms/$1/$cmd" | jq . ;;
     delete)  "${CURL[@]}" -X DELETE "$FCVM_URL/v1/vms/$1" | jq . ; rm -f "$1.key" "$1.known_hosts" "$1.target" ;;
-    *) sed -n '2,10p' "$0"; exit 1 ;;
+    url)     echo "$FCVM_URL" ;;
+    *) usage; exit 1 ;;
 esac

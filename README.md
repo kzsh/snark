@@ -95,6 +95,7 @@ TLS uses TLS 1.3 with X25519 key exchange and an ECDSA P-384 certificate:
 | POST | `/v1/vms/{id}/stop` or `/start` | VM keeps its disk, credentials and ssh port |
 | DELETE | `/v1/vms/{id}` | kill and delete everything (also works mid-provisioning) |
 | GET | `/v1/images`, `/healthz` | `/healthz` needs no auth |
+| GET | `/fcvm`, `/fcvm.sha256` | client script and checksum (no auth) |
 
 The create body is optional:
 
@@ -121,11 +122,22 @@ A credentials response looks like:
 `known_hosts` contains the guest's own host keys. The guest reports them over the serial console at
 first boot, so clients can use `StrictHostKeyChecking=yes` without trust-on-first-use.
 
+### Client install (on any machine)
+The server publishes its own client at `/fcvm`, with no auth needed because it holds no secrets.
+Downloaded copies default to that server's URL, so clients only need the token:
+```
+mkdir -p ~/.local/bin ~/.config/fcvm
+curl -fsSL https://snark.example.com:8443/fcvm -o ~/.local/bin/fcvm && chmod +x ~/.local/bin/fcvm
+curl -fsSL https://snark.example.com:8443/fcvm.sha256       # optional: compare with `sha256sum ~/.local/bin/fcvm`
+(umask 077; echo '<token>' > ~/.config/fcvm/token)    # or: export FCVM_TOKEN=<token>
+fcvm create
+```
+The client needs `bash`, `curl`, `jq` and `ssh`.
+
 ### Examples
 ```
 curl --cacert cert.pem -H "Authorization: Bearer $TOKEN" -d '{}' "https://192.0.2.10:8443/v1/vms?wait=300"
 
-export FCVM_URL=https://192.0.2.10:8443 FCVM_TOKEN=… FCVM_CACERT=cert.pem
 fcvm create 2 2048 20          # saves vm-xxxx.key / vm-xxxx.known_hosts
 fcvm ssh vm-xxxx
 fcvm create-async; fcvm status vm-xxxx 120; fcvm creds vm-xxxx

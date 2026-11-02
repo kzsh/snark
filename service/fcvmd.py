@@ -6,6 +6,7 @@ job/state machine, slot (IP/port) allocation, long-polling, TTL reaping and pers
 
 API (all /v1 routes need `Authorization: Bearer <token>`):
   GET    /healthz
+  GET    /fcvm, /fcvm.sha256              public: client script (default URL = this server)
   GET    /v1/images
   GET    /v1/vms
   POST   /v1/vms[?wait=SECONDS]          {"image","vcpus","mem_mib","disk_gib","ttl_seconds","name"}
@@ -15,6 +16,7 @@ API (all /v1 routes need `Authorization: Bearer <token>`):
   POST   /v1/vms/{id}/start | /stop
   DELETE /v1/vms/{id}
 """
+import hashlib
 import hmac
 import json
 import os
@@ -514,6 +516,14 @@ class Manager:
             "ssh_command": f"ssh -i {vid}.key -o UserKnownHostsFile={vid}.known_hosts -p {port} {user}@{host}",
         }
 
+    def client_script(self):
+        with open(os.path.join(self.cfg.home, "client", "fcvm"), "rb") as f:
+            script = f.read()
+        host = self.cfg.external_host
+        if not re.fullmatch(r"[A-Za-z0-9.:\[\]-]+", host):
+            raise ApiError(500, "EXTERNAL_HOST has unexpected characters")
+        return script.replace(b"__FCVM_DEFAULT_URL__", f"https://{host}:{self.cfg.port}".encode(), 1)
+
     def console(self, vid):
         self.get(vid)
         d = self.vm_dir(vid)
@@ -611,6 +621,18 @@ def make_handler(mgr, expected_auth, limiter):
             try:
                 if parts == ["healthz"] and method == "GET":
                     return self.send_json(200, {"ok": True})
+                if parts in (["fcvm"], ["fcvm.sha256"]) and method == "GET":
+                    # public: the client script holds no secrets; default URL points back at this server
+                    script = mgr.client_script()
+                    if parts == ["fcvm.sha256"]:
+                        return self.send_text(200, hashlib.sha256(script).hexdigest() + "  fcvm\n")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/x-shellscript; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="fcvm"')
+                    self.send_header("Content-Length", str(len(script)))
+                    self.end_headers()
+                    self.wfile.write(script)
+                    return
                 ip = self.client_address[0]
                 if not self.authorized():
                     wait_s = limiter.blocked_for_failures(ip)
