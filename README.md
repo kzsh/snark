@@ -1,247 +1,478 @@
 # microvm-host
 
-HTTP(S) API that boots **Debian 13 Firecracker microVMs** on this host, generates a unique SSH
-keypair per VM, installs it in the guest, and hands the credentials back to the caller.
-Boot to ssh-ready takes about 6 s.
+A small single-host service that runs Debian 13 virtual machines on [Firecracker](https://firecracker-microvm.github.io/)
+and gives each one its own SSH credentials. Clients ask an authenticated HTTPS API for a VM; the
+service boots it, generates an Ed25519 keypair, installs the public key in the guest, and returns
+the private key, the host and port to connect to, and the guest's SSH host key. On the machine it
+was developed on, a VM is reachable over SSH about 6 seconds after the request.
+
+It is meant for one machine dedicated to the task, for example to hand out disposable Linux
+machines to people, CI jobs or LLM agents on a LAN. It is not a cluster scheduler, a container
+runtime or a general-purpose VM manager.
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Status and limitations](#status-and-limitations)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Configuration](#configuration)
+- [TLS](#tls)
+- [HTTP API](#http-api)
+- [Clients](#clients)
+- [Monitoring](#monitoring)
+- [Guests](#guests)
+- [Security model](#security-model)
+- [Rate limiting](#rate-limiting)
+- [Operations](#operations)
+- [Building](#building)
+- [Repository layout](#repository-layout)
+- [Related projects](#related-projects)
+
+## How it works
 
 ```
-client ──HTTPS + Bearer token──▶ fcvmd (python, user "microvm", unprivileged)
-                                   │ runs scripts/vm-{create,start,stop,destroy}.sh
-                                   │ systemctl start microvm@<id>   (allowed by a narrow polkit rule)
-                                   ▼
-            systemd unit microvm@<id> ─▶ jailer (root) ─▶ firecracker (uid 900000+slot, chroot, seccomp)
-                                   │ tap fctapN (owned by that uid only) on bridge fcbr0, NAT egress
-host:22000+N ──DNAT──▶ 172.30.0.(10+N):22
+client ── HTTPS + bearer token ──▶ fcvmd  (Python, unprivileged user "microvm")
+                                     │  runs scripts/vm-{create,start,stop,destroy}.sh
+                                     │  systemctl start microvm@<id>   (allowed by a polkit rule)
+                                     ▼
+               systemd unit microvm@<id> ─▶ jailer (root) ─▶ firecracker (uid 900000+slot, chroot, seccomp)
+                                     │  tap fctapN, owned by that uid, on bridge fcbr0, NAT to the internet
+host:22000+N ── DNAT ──▶ 172.30.0.(10+N):22
 ```
 
-## Why not an existing framework
-* **NVIDIA OpenShell**: a policy-enforcing sandbox runtime for AI agents, with its own gateway and CLI. It doesn't
-  provide "plain Debian VM + SSH creds over a simple authenticated HTTP API".
-* **Weave Ignite / flintlock**: archived or unmaintained.
-* **firecracker-containerd / Kata**: container runtimes, not "give me a VM with SSH".
-* **E2B**: the open-source infra needs Nomad, Consul and GCP.
+- **fcvmd** (`service/fcvmd.py`) is the API daemon. It uses only the Python standard library and
+  runs as an unprivileged user. Each VM is a job with a persisted state machine; clients either wait
+  on the create request or poll/long-poll its status. The daemon does no VM work itself: it calls
+  the shell scripts in `scripts/`.
+- **Each VM** runs inside the Firecracker jailer, in its own systemd unit `microvm@<id>.service`.
+  A polkit rule lets the daemon's user start and stop only those units. The jailer chroots
+  Firecracker, puts it in a private mount namespace and drops it to a uid derived from the VM's slot.
+- **Networking** is set up once at boot by root (`setup/net-up.sh`): a bridge, a fixed pool of tap
+  devices (one per slot, each owned by that slot's uid), NAT for guest egress, and a DNAT rule per
+  slot so that host port `22000+N` reaches the SSH server of the VM in slot `N`.
+- **The guest image** is built without root from the official Debian genericcloud image
+  (`scripts/build-image.sh`): the root partition is extracted and modified offline with `debugfs`.
+  cloud-init is disabled; instead a small init script reads per-VM settings (IP, user, public key,
+  hostname) from the kernel command line, generates the guest's SSH host key, and prints the host key
+  and a ready marker on the serial console. The host reads the console to know when the VM is ready
+  and which host key to put in the returned `known_hosts`.
+- **Disks** are sparse copies of the base image, grown to the requested size; the guest grows its
+  filesystem on first boot.
 
-So this repo is small and purpose-built, modelled on fly.io Machines:
-* a per-host daemon with a persistent state machine;
-* async create plus `?wait=` long-poll;
-* a tiny guest init driven by injected config.
+Default paths on the host:
 
-## Layout
-| path | what |
+| path | contents |
 |---|---|
-| `setup/install.sh` | one-time root install (user, files, token, TLS, systemd, ufw, self-test) |
-| `setup/tls-letsencrypt.sh`, `tls-deploy-hook.sh` | root: ACME DNS-01 (Cloudflare) issuance, renewal install and hot reload |
-| `setup/jail-{run,stop,clean}.sh`, `systemd/microvm@.service`, `polkit/50-microvm.rules` | root side of the per-VM jailer units |
-| `setup/net-up.sh` / `net-down.sh` | root: bridge, tap pool owned by `microvm`, NAT/DNAT, isolation |
-| `scripts/build-image.sh` | **unprivileged**: Debian genericcloud image to Firecracker rootfs (debugfs, no mounts) |
-| `scripts/vm-*.sh` | per-VM create/start/stop/destroy (unprivileged) |
-| `guest/` | `fcvm-init` (sets IP, user, authorized_keys and host keys from kernel cmdline `fcvm.*`), readiness unit |
-| `service/fcvmd.py` | the API daemon (stdlib only) |
-| `client-rs/` | Rust clients: `fcvm-core` (lib), `fcvm` (CLI), `fcvm-tui` (dashboard); `build-dist.sh` |
-| `client/install.sh`, `client/fcvm.sh` | served client installer; legacy bash client |
+| `/opt/microvm` | code (scripts, daemon, Firecracker binaries, client binaries) |
+| `/etc/microvm/microvm.conf` | configuration |
+| `/etc/microvm/api-token` | API token (root:microvm 0640) |
+| `/etc/microvm/tls/` | TLS certificate and key |
+| `/var/lib/microvm/images/` | base images (kernel + root filesystem) |
+| `/var/lib/microvm/vms/<id>/` | per-VM state, SSH keypair, logs |
+| `/var/lib/microvm/jail/firecracker/<id>/root/` | per-VM chroot: disk, kernel, Firecracker config |
 
-Installed paths:
-* code: `/opt/microvm`
-* config: `/etc/microvm/microvm.conf`
-* token: `/etc/microvm/api-token`
-* TLS cert: `/etc/microvm/tls/`
-* state: `/var/lib/microvm/{images,vms}`
+## Status and limitations
 
-## Install
+- Developed and tested on one machine: Ubuntu 24.04, x86_64, kernel 6.11, with Docker and ufw also
+  installed. Other distributions and architectures have not been tried.
+- `setup/install.sh` assumes a Debian/Ubuntu host (`apt-get` is used to install `acl` and, for
+  Let's Encrypt, `certbot`).
+- The guest kernel is downloaded from the Firecracker project's CI artifact bucket. Those artifacts
+  are intended for Firecracker's own testing and may move or disappear; neither the kernel nor the
+  Debian image download is currently checksum-verified.
+- There is one API token. There are no users, per-client tokens, quotas per client or audit log of
+  who created what.
+- Private keys of VMs stay on the host and can be fetched again until the VM is deleted.
+- The API server is Python's `http.server` with TLS, authentication and rate limits. It has been
+  used on a LAN; for exposure to the internet a reverse proxy in front of it is advisable.
+- Only Debian images are supported (`debian-13` by default, `debian-12` can be built).
+- There is no snapshotting, live migration, GPU support or resizing of existing VMs.
+- The end-to-end test (`setup/selftest.sh`) needs root and KVM. There is no CI yet.
+
+## Requirements
+
+Host:
+
+- Linux on x86_64 with KVM (`/dev/kvm`)
+- systemd 248 or newer, polkit with JavaScript rules (0.106 or newer)
+- iptables (the nftables backend works), iproute2
+- Python 3 (tested with 3.12)
+- e2fsprogs (`debugfs`, `e2fsck`), util-linux (`sfdisk`), openssh-client (`ssh-keygen`), curl, jq,
+  openssl, acl (installed by the installer if missing)
+- Root access once, for installation
+- Internet access during installation to download Firecracker, the guest kernel and the Debian image
+
+Clients only need network access to the API port and to the SSH port range.
+
+## Installation
+
+```sh
+git clone <this repository> microvm-host
+cd microvm-host
+sudo ./setup/install.sh
+sudo cat /etc/microvm/api-token
 ```
-sudo ./setup/install.sh          # runs an end-to-end self-test at the end
-sudo cat /etc/microvm/api-token  # the expected "Authorization: Bearer <token>"
-```
-### Publicly trusted TLS (Let's Encrypt, no client cert distribution)
-This uses DNS-01 via Cloudflare, so no inbound port 80 is needed. The name may point at a LAN IP.
 
-1. Create a Cloudflare API token with **Zone → DNS → Edit** on the zone.
-2. Put it in a root-only file:
-   ```
+The installer:
+
+1. creates the system user `microvm` (member of `kvm`);
+2. installs the code to `/opt/microvm`, plus Firecracker and the jailer: from `bin/` in the checkout
+   if present, otherwise downloaded from the Firecracker release (checksums are verified);
+3. creates `/etc/microvm/microvm.conf` from `config/microvm.conf` if it does not exist, setting
+   `EXTERNAL_HOST` to the address of the default-route interface. On later runs it keeps the file and
+   only appends settings that are new;
+4. generates the API token (`openssl rand -hex 32`) and a self-signed TLS certificate if none exist;
+5. builds the Debian image as the `microvm` user (downloads about 3 GB), unless a prebuilt image is
+   present in `build/images/`;
+6. installs and starts `microvm-net.service` and `fcvmd.service`, the `microvm@.service` template and
+   the polkit rule; opens the API port and SSH port range in ufw if ufw is active;
+7. runs `setup/selftest.sh`, which creates VMs, connects to them, checks isolation and the jail, and
+   deletes them again.
+
+Re-running the installer is the upgrade path. It does not stop or delete existing VMs; the daemon
+restarts and picks them up again. The network setup is re-applied, which briefly (about a second)
+interrupts new connections to VMs.
+
+## Configuration
+
+Everything is in `/etc/microvm/microvm.conf` (shell syntax, read by the scripts and the daemon).
+The file in `config/` documents every setting. The ones most likely to need changing:
+
+| setting | default | meaning |
+|---|---|---|
+| `EXTERNAL_HOST` | detected at install | host name or IP returned to clients in credentials |
+| `API_PORT` | `8443` | HTTPS port of the API |
+| `SSH_PORT_BASE` | `22000` | VM in slot N is reachable on host port `SSH_PORT_BASE + N` |
+| `SLOT_COUNT` | `64` | maximum number of VMs (one tap device and one port each) |
+| `SUBNET_PREFIX` | `172.30.0` | /24 used for guests on the bridge |
+| `GUEST_DNS` | `1.1.1.1,9.9.9.9` | resolvers configured in guests |
+| `BLOCK_PRIVATE_NETS` | `1` | guests cannot reach the host, RFC 1918 ranges or link-local |
+| `DEFAULT_VCPUS` / `DEFAULT_MEM_MIB` / `DEFAULT_DISK_GIB` | `2` / `2048` / `10` | VM size when not requested |
+| `MAX_VCPUS` / `MAX_MEM_MIB` / `MAX_DISK_GIB` | `8` / `16384` / `100` | per-VM limits |
+| `MAX_TOTAL_MEM_MIB` | `30720` | sum of memory across all VMs (`0` = unlimited) |
+| `DEFAULT_TTL_SECONDS` / `MAX_TTL_SECONDS` | `0` / `0` | automatic deletion (`0` = never / no cap) |
+| `USE_JAILER` | `1` | run Firecracker in the jailer (change only while no VMs exist) |
+| `AUTOSTART` | `1` | restart VMs that should be running when fcvmd starts |
+| `TLS_MODE` | `selfsigned` | `selfsigned` or `letsencrypt`, see [TLS](#tls) |
+
+After editing, restart the daemon (`sudo systemctl restart fcvmd`) or, for network settings,
+re-run the installer.
+
+To rotate the API token:
+
+```sh
+openssl rand -hex 32 | sudo tee /etc/microvm/api-token >/dev/null && sudo systemctl restart fcvmd
+```
+
+## TLS
+
+The API only listens on HTTPS (TLS 1.2 minimum; in practice TLS 1.3 with X25519). Certificates are
+ECDSA P-384.
+
+**Self-signed** (`TLS_MODE=selfsigned`, the default): the installer creates a certificate for the
+host's names and addresses. Clients need `/etc/microvm/tls/cert.pem` (`curl --cacert`,
+`fcvm --cacert`, or add it to their trust store).
+
+**Let's Encrypt** (`TLS_MODE=letsencrypt`): requires a domain whose DNS is hosted on Cloudflare.
+Validation uses the DNS-01 challenge, so the host does not need to be reachable from the internet,
+and the name may point at a private address.
+
+1. Create a Cloudflare API token with the permission *Zone → DNS → Edit* for the zone. If you
+   restrict the token by client IP, include the host's public IPv4 address (the host may not have
+   IPv6). `setup/cf-check.py <zone>` checks a token.
+2. Store it:
+   ```sh
    sudo install -m 600 /dev/null /etc/microvm/cloudflare.ini
-   echo 'dns_cloudflare_api_token = <token>' | sudo tee /etc/microvm/cloudflare.ini >/dev/null
+   sudoedit /etc/microvm/cloudflare.ini    # dns_cloudflare_api_token = <token>
    ```
-3. Edit `/etc/microvm/microvm.conf`:
-   ```
+3. Set in `/etc/microvm/microvm.conf`:
+   ```sh
    TLS_MODE=letsencrypt
-   ACME_DOMAIN=snark.example.com
+   ACME_DOMAIN=vm.example.com
    ACME_EMAIL=admin@example.com
-   EXTERNAL_HOST=snark.example.com
-   DNS_RECORD_IP=192.0.2.10       # optional: setup creates/updates the A record (DNS-only)
+   EXTERNAL_HOST=vm.example.com
+   DNS_RECORD_IP=192.0.2.10    # optional: create/update this A record (not proxied)
    ```
 4. Re-run `sudo ./setup/install.sh`.
 
-The result:
-* an ECDSA P-384 certificate with an ECDSA chain;
-* auto-renewal via `certbot.timer`;
-* the renewal hook hot-reloads fcvmd (`systemctl reload fcvmd`), so VMs are untouched.
+certbot's timer renews the certificate; a deploy hook copies it to `/etc/microvm/tls/` and reloads
+fcvmd without restarting it. Note that the record and the certificate name are public (DNS and
+Certificate Transparency logs).
 
-Rotate the token with `openssl rand -hex 32 | sudo tee /etc/microvm/api-token && sudo systemctl restart fcvmd`.
+## HTTP API
 
-## API
-Every `/v1` route needs the header `Authorization: Bearer <token>`.
+All `/v1` routes require `Authorization: Bearer <token>`. Responses are JSON.
 
-TLS uses TLS 1.3 with X25519 key exchange and an ECDSA P-384 certificate:
-* `TLS_MODE=selfsigned`: give clients `/etc/microvm/tls/cert.pem` (`curl --cacert`).
-* `TLS_MODE=letsencrypt`: clients need nothing extra.
-
-| method | path | notes |
+| method | path | description |
 |---|---|---|
-| POST | `/v1/vms?wait=300` | sync: blocks until ready, returns `201 {vm, credentials}` |
-| POST | `/v1/vms` | async job: `202 {vm}` with `status: queued/provisioning` |
-| GET | `/v1/vms/{id}?wait=60` | long-polls until not transitional |
-| GET | `/v1/vms/{id}/credentials[?wait=N]` | `409` until running |
-| GET | `/v1/vms` | list |
-| GET | `/v1/vms/{id}/console` | provisioning log plus serial console (debugging) |
-| POST | `/v1/vms/{id}/stop` or `/start` | VM keeps its disk, credentials and ssh port |
-| DELETE | `/v1/vms/{id}` | kill and delete everything (also works mid-provisioning) |
-| GET | `/v1/images`, `/healthz` | `/healthz` needs no auth |
-| GET | `/install.sh`, `/dl/...`, `/fcvm.sh` | client installer, binaries, legacy bash client (no auth) |
+| `POST` | `/v1/vms` | create a VM; returns `202 {vm}` immediately |
+| `POST` | `/v1/vms?wait=SECONDS` | create and wait; returns `201 {vm, credentials}` when running, `500 {vm, error}` on failure, `202 {vm}` if the wait ran out |
+| `GET` | `/v1/vms` | list VMs |
+| `GET` | `/v1/vms/{id}[?wait=SECONDS]` | one VM; with `wait`, blocks while the VM is in a transitional state |
+| `GET` | `/v1/vms/{id}/credentials[?wait=SECONDS]` | SSH credentials; `409` until the VM is running |
+| `GET` | `/v1/vms/{id}/console` | provisioning log and serial console (last 64 KiB each) |
+| `POST` | `/v1/vms/{id}/stop` | graceful shutdown; disk, keys and port are kept |
+| `POST` | `/v1/vms/{id}/start` | start a stopped VM |
+| `DELETE` | `/v1/vms/{id}` | stop and delete everything, also during provisioning |
+| `GET` | `/v1/images` | available images and the default |
+| `GET` | `/healthz` | liveness, no authentication |
 
-The create body is optional:
+The maximum `wait` is 600 seconds.
+
+Create request body (all fields optional):
 
 ```json
-{"vcpus":2,"mem_mib":2048,"disk_gib":10,"ttl_seconds":3600,"name":"ci-42","image":"debian-13"}
+{"name": "ci-42", "image": "debian-13", "vcpus": 2, "mem_mib": 2048, "disk_gib": 10, "ttl_seconds": 3600}
 ```
 
-Defaults and limits are in `microvm.conf`. A VM with `ttl_seconds` set is deleted automatically when it expires.
+VM states:
 
-States:
-* `queued` → `provisioning` → `running`, or `failed` (the error is in `.error` and `/console`);
-* `stopping` → `stopped` → `starting` → `running`;
-* `deleting` → gone.
+- `queued` → `provisioning` → `running`, or `failed` (reason in `error` and in `/console`)
+- `running` → `stopping` → `stopped` → `starting` → `running`
+- any → `deleting` → removed
 
-A credentials response looks like:
+A VM whose guest shuts itself down becomes `stopped`. After a host reboot, VMs that were running
+are started again (`AUTOSTART=1`) with the same address, port and keys.
+
+Credentials response:
 
 ```json
-{"vm_id":"vm-…","user":"debian","host":"192.0.2.10","port":22000,
- "private_key":"-----BEGIN OPENSSH PRIVATE KEY-----…","public_key":"ssh-ed25519 …",
- "host_keys":["ssh-ed25519 …"],"known_hosts":"[192.0.2.10]:22000 ssh-ed25519 …\n",
- "ssh_command":"ssh -i vm-….key -o UserKnownHostsFile=vm-….known_hosts -p 22000 debian@192.0.2.10"}
+{
+  "vm_id": "vm-3f9c1a02b7",
+  "user": "debian",
+  "host": "vm.example.com",
+  "port": 22000,
+  "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\n...",
+  "public_key": "ssh-ed25519 AAAA... debian@vm-3f9c1a02b7",
+  "host_keys": ["ssh-ed25519 AAAA..."],
+  "known_hosts": "[vm.example.com]:22000 ssh-ed25519 AAAA...\n",
+  "ssh_command": "ssh -i vm-3f9c1a02b7.key -o UserKnownHostsFile=vm-3f9c1a02b7.known_hosts -p 22000 debian@vm.example.com"
+}
 ```
 
-`known_hosts` contains the guest's own host keys. The guest reports them over the serial console at
-first boot, so clients can use `StrictHostKeyChecking=yes` without trust-on-first-use.
+`known_hosts` contains the host key the guest generated and reported at first boot, so clients can
+connect with `StrictHostKeyChecking=yes`.
 
-### Clients: `fcvm` (CLI) and `fcvm-tui` (live dashboard)
-Rust, in `client-rs/`, as a workspace of three crates:
+Example with curl:
 
-| crate | binary | what |
+```sh
+curl -H "Authorization: Bearer $TOKEN" -d '{"ttl_seconds": 3600}' \
+     "https://vm.example.com:8443/v1/vms?wait=300"
+```
+
+Error responses have the form `{"error": "..."}`. Rate-limited requests get `429` with a
+`Retry-After` header.
+
+## Clients
+
+The `client-rs/` directory is a Cargo workspace:
+
+| crate | binary | description |
 |---|---|---|
-| `fcvm-core` | (lib) | config resolution, HTTPS client (rustls + Mozilla roots, `--cacert`/`--insecure`), API types, credential cache, `ssh_config` generation |
-| `fcvm-cli` | `fcvm` | `create`, `ls`, `status --wait`, `creds`, `ssh`, `ssh-config`, `console`, `start`, `stop`, `rm`, `images`, `login`, `config`; `--json` everywhere |
-| `fcvm-tui` | `fcvm-tui` | auto-refreshing VM/job table with states (1s while anything is busy); create form, delete, start/stop, console viewer; Enter = ssh |
+| `fcvm-core` | library | configuration lookup, HTTPS client (rustls with built-in Mozilla roots), API types, local credential cache, `ssh_config` generation |
+| `fcvm-cli` | `fcvm` | command-line client |
+| `fcvm-tui` | `fcvm-tui` | terminal UI that lists VMs and their states, refreshing every 2 s (every 1 s while a VM is changing state) |
+| `fcvm-top` | `fcvm-top` | host monitor, runs on the server; see [Monitoring](#monitoring) |
 
-Install on a client (Linux x86_64/aarch64 static, macOS arm64/x86_64). The server publishes them
-without auth; downloaded binaries already know the server URL:
+The server publishes prebuilt `fcvm` and `fcvm-tui` binaries (static Linux x86_64 and aarch64,
+macOS arm64 and x86_64) without authentication, together with an installer:
+
+```sh
+curl -fsSL https://vm.example.com:8443/install.sh | sh   # installs to ~/.local/bin, verifies checksums
+fcvm login                                              # reads the token, stores it in ~/.config/fcvm/token
 ```
-curl -fsSL https://snark.example.com:8443/install.sh | sh     # -> ~/.local/bin/{fcvm,fcvm-tui}, verifies sha256
-fcvm login                                              # paste token -> ~/.config/fcvm/token (0600)
-fcvm create --name web            # waits, caches creds in ~/.local/share/fcvm/vms/<id>/
-fcvm ssh web                      # by name or id; multiplexed; strict host-key checking
-fcvm ssh web uname -a             # remote command
-fcvm ssh web -L 8080:localhost:80 # ssh options
-fcvm-tui                          # dashboard
+
+Binaries downloaded from a server have that server's URL written into them (macOS arm64 binaries
+are code-signed and left unmodified; the installer writes the URL to `~/.config/fcvm/url` instead),
+so no further configuration is needed. The URL can be overridden with `--url` or `FCVM_URL`; for a self-signed
+server use `--cacert` / `FCVM_CACERT`.
+
+`fcvm` commands:
+
+```sh
+fcvm create [--name N] [--vcpus N] [--mem MiB] [--disk GiB] [--ttl SECONDS] [--no-wait]
+fcvm ls
+fcvm status <vm> [--wait SECONDS]
+fcvm creds <vm>                     # fetch and cache credentials
+fcvm ssh <vm> [ssh options] [-- command]
+fcvm ssh-config [<vm>]
+fcvm console <vm>
+fcvm start|stop <vm>
+fcvm rm <vm>...
+fcvm images | config | login
 ```
-For plain `ssh`, `scp` and `rsync`, add `Include ~/.local/share/fcvm/ssh_config` to `~/.ssh/config`.
-Then `ssh web` and `rsync -a dir/ web:` work.
 
-Other endpoints:
-* `GET /dl` lists platforms and checksums.
-* `GET /dl/<platform>/<fcvm|fcvm-tui>[.sha256]` serves one binary or its checksum.
-* `GET /fcvm.sh` is the legacy bash client, a fallback for other platforms.
+`<vm>` is an ID or a unique name. Every command accepts `--json`. Credentials are cached in
+`~/.local/share/fcvm/vms/<id>/`, so `fcvm ssh` works from any directory. SSH connections are
+multiplexed per VM (`ControlMaster`, kept for 10 minutes). The file `~/.local/share/fcvm/ssh_config`
+is kept up to date; adding `Include ~/.local/share/fcvm/ssh_config` to `~/.ssh/config` makes plain
+`ssh`, `scp` and `rsync` work with VM IDs and names.
 
-Server-side builds need rustup, zig and cargo-zigbuild (all user-local), then `client-rs/build-dist.sh`,
-then `setup/install.sh`.
+`fcvm-tui` keys: arrows or `j`/`k` select, `c` create, `s` start/stop, `d` delete, `l` console,
+`Enter` SSH into the selected VM (the TUI resumes afterwards), `r` refresh, `?` help, `q` quit.
 
-### Examples### Examples
-```
-curl --cacert cert.pem -H "Authorization: Bearer $TOKEN" -d '{}' "https://192.0.2.10:8443/v1/vms?wait=300"
+`client/fcvm.sh` is an older bash client (needs curl and jq), served at `/fcvm.sh` for platforms
+without a prebuilt binary.
 
-fcvm create --vcpus 2 --mem 2048 --disk 20 --ttl 3600
-fcvm --json create --no-wait --name job1; fcvm status job1 --wait 120; fcvm creds job1
-fcvm rm job1
-```
+Other public download endpoints: `GET /dl` (platforms and checksums),
+`GET /dl/<platform>/<fcvm|fcvm-tui>[.sha256]`, and `GET /fcvm` (the Linux x86_64 CLI).
+
+## Monitoring
+
+`sudo fcvm-top` shows the state of the host in a terminal UI. It reads `/proc`, `/sys`, systemd,
+the journal and the state directory directly, so it also works while fcvmd is not running.
+
+- host: CPU (total, per core, history), memory and the memory committed to VMs, swap, load, disk
+  usage of the state directory, network throughput of the uplink and the bridge
+- services: state of `fcvmd`, `microvm-net` and `certbot.timer`, API response time, certificate
+  expiry, slots and memory budget in use, failed authentications and `429` responses in the last hour
+- per VM: state, slot, port, Firecracker PID and uid, CPU, resident memory, allocated and used disk,
+  network rates from its tap device, established SSH connections (when the kernel exposes the
+  conntrack table), uptime, TTL; Firecracker processes without a VM record are listed as `orphan`
+- the selected VM's details or live serial console (`Tab`), and the fcvmd and VM unit journal (`a`
+  shows HTTP access lines)
+- `s` stop/start, `R` restart, `d` delete (via the API, using the server's token)
 
 ## Guests
-* Image: Debian 13 genericcloud with cloud-init disabled. Kernel: the Firecracker CI 6.1 build.
-* User: `debian`, with passwordless sudo.
-* SSH: password login and root login are disabled.
-* Disk: root fs grows to `disk_gib` on first boot.
-* Network egress: NAT to the internet.
-* Isolation: guests can't reach the host, the LAN, RFC1918 ranges or other guests (`BLOCK_PRIVATE_NETS=1`).
-* Rebuild or add images as the service user. Running VMs are unaffected:
-  ```
-  sudo -u microvm env TMPDIR=/var/lib/microvm/tmp /opt/microvm/scripts/build-image.sh debian-13
-  sudo -u microvm env TMPDIR=/var/lib/microvm/tmp /opt/microvm/scripts/build-image.sh debian-12
-  ```
 
-## Monitoring: `sudo fcvm-top`
-A btop-style live view of the host, run on the server. It's the fourth crate in `client-rs/`.
-It reads `/proc`, `/sys`, systemd, the journal and the state dir directly, so it keeps working when
-fcvmd is down.
+- Debian 13 (trixie) genericcloud image with cloud-init disabled; Firecracker CI kernel 6.1
+- user `debian` with passwordless sudo; no password login, no root login over SSH
+- a single Ed25519 SSH host key, generated in the guest at first boot
+- static IP on the bridge, DNS from `GUEST_DNS`, outbound internet through NAT
+- no access to the host, other guests, or private and link-local ranges (with `BLOCK_PRIVATE_NETS=1`)
+- the root filesystem grows to the requested disk size on first boot
 
-* **Host:** CPU total, per-core and history; memory, including RAM committed to VMs; swap; load; disk
-  usage of the state dir and of VM disks; throughput on the LAN interface and on `fcbr0`, with history.
-* **Services:** state and restarts of `fcvmd`, `microvm-net` and `certbot.timer`; API liveness and
-  latency; days left on the TLS cert and the next renewal check; slots and memory budget used; auth
-  failures and 429s in the last hour.
-* **VMs:** status, slot, port, Firecracker PID, jailed uid, CPU%, RSS, threads, real vs. allocated disk,
-  per-VM network rates from the tap, established SSH connections (if conntrack procfs exists), uptime
-  and TTL.
-* **Orphans:** Firecracker processes without a state dir are flagged as `orphan`.
-* **Panes:** details for the selected VM with a CPU sparkline, or its live serial console (Tab), plus a
-  streaming event journal of fcvmd and the VM units (`a` toggles HTTP access lines).
-* **Actions:** `s` stop/start, `R` restart, `d` delete, through the API with the server's token.
+Images can be rebuilt or added while VMs are running; existing VMs keep their own disks:
+
+```sh
+sudo -u microvm env TMPDIR=/var/lib/microvm/tmp /opt/microvm/scripts/build-image.sh debian-13
+sudo -u microvm env TMPDIR=/var/lib/microvm/tmp /opt/microvm/scripts/build-image.sh debian-12
+```
+
+## Security model
+
+The threat model is: API clients are trusted with the token; users of a VM have root inside that VM
+and are not trusted beyond it.
+
+- **Host processes.** fcvmd and the scripts run as the unprivileged user `microvm`. The only root
+  components are the network setup at boot, the per-VM jailer units and their helper scripts
+  (`setup/jail-*.sh`), which validate the VM ID and treat everything under the state directory as
+  untrusted input. The polkit rule allows the `microvm` user to start, stop and kill only units named
+  `microvm@vm-<10 hex digits>.service`.
+- **VM isolation.** Each Firecracker process runs with its own uid and gid, in a chroot containing
+  only that VM's disk, kernel and configuration plus `/dev/kvm` and `/dev/net/tun`, in a private mount
+  namespace, with Firecracker's seccomp filters. Its tap device can only be opened by its uid. The
+  daemon grants the jailed uid access to the VM's files with ACLs. The jailer's PID namespace and
+  cgroup features are not used; the units live in systemd's cgroups.
+- **Network.** Guests can reach the internet but not the host, other guests (bridge ports are
+  isolated) or private ranges. Only TCP port 22 of each guest is reachable from outside, through the
+  host's DNAT port for that slot.
+- **Keys.** All keys are elliptic-curve: per-VM client keys and guest host keys are Ed25519, the TLS
+  key is ECDSA P-384. Guest sshd accepts only Ed25519 public keys, uses Curve25519 key exchange
+  (preferring the `mlkem768x25519` and `sntrup761x25519` hybrids) and AEAD ciphers.
+- **Secrets on the host.** The API token is in `/etc/microvm/api-token` (root:microvm 0640). VM
+  private keys are in `/var/lib/microvm/vms/<id>/` (directory 0700, key 0600) until the VM is deleted.
+  The Cloudflare token, if used, is root-only.
+- **API.** The token is compared in constant time; failed attempts are delayed and rate-limited per
+  client IP.
+
+## Rate limiting
+
+The limits are designed around clients that open many short connections, such as agents that run
+each command through a separate `ssh host command`.
+
+- **SSH to VMs** is key-only, so there is no login throttling. A kernel-level ceiling drops new
+  connections above `NET_SSH_NEWCONN_PER_MIN` (default 1200 per minute, per source IP and VM). Guest
+  sshd allows `MaxStartups 100:30:300` and `MaxSessions 64`. Reusing connections
+  (`-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cm-%C`, as `fcvm ssh` does)
+  avoids most new connections altogether.
+- **API, failed authentication**: after `AUTH_FAIL_LIMIT` (10) failures within `AUTH_FAIL_WINDOW`
+  (300 s), further requests with an invalid token from that IP get `429`. Requests with the valid
+  token are not affected, so clients sharing an IP keep working.
+- **API, authenticated requests**: a per-IP budget of `REQ_RATE_PER_SEC` (20) with bursts of
+  `REQ_BURST` (200). Long-polling with `?wait=` counts as one request.
+- **API connections**: at most `MAX_CONN_PER_IP` (64) and `MAX_CONN_TOTAL` (512) concurrent
+  connections, plus a kernel-level ceiling on new connections (`NET_API_NEWCONN_PER_MIN`).
 
 ## Operations
-* `systemctl restart fcvmd`: VMs keep running (`KillMode=process`) and are re-adopted.
-* After a host reboot, VMs that were running restart automatically (`AUTOSTART=1`) with the same IP, port and keys.
-* Logs: `journalctl -u fcvmd` and `journalctl -u 'microvm@*'`; `systemctl list-units 'microvm@*'` lists running VMs. Per-VM files: `/var/lib/microvm/vms/<id>/{provision.log,console.log}`.
-* Capacity: `SLOT_COUNT` (64) concurrent VMs, plus a `MAX_TOTAL_MEM_MIB` memory budget.
-* External access: clients connect to `EXTERNAL_HOST:22000-22063` and `:8443`. For access from outside the
-  LAN, forward those ports on the router (or set `EXTERNAL_HOST` to a public name or IP).
-* Uninstall: `systemctl disable --now fcvmd microvm-net && /opt/microvm/setup/net-down.sh`.
 
-## Rate limiting (agent-friendly)
-LLM agents often drive VMs with many short `ssh host cmd` connections, which looks like a brute-force
-pattern. So:
+- **Logs**: `journalctl -u fcvmd`, `journalctl -u 'microvm@*'`; per VM in
+  `/var/lib/microvm/vms/<id>/provision.log` and `console.log`.
+- **Running VMs**: `systemctl list-units 'microvm@*'`, `sudo fcvm-top`, or `fcvm ls`.
+- **Restarts**: restarting fcvmd does not affect running VMs. Stopping a `microvm@<id>` unit shuts
+  the guest down (Ctrl-Alt-Del, then a kill after `STOP_GRACE_SECONDS`); this also happens on host
+  shutdown.
+- **Reaching VMs from elsewhere**: clients connect to `EXTERNAL_HOST` on the API port and on ports
+  `SSH_PORT_BASE` to `SSH_PORT_BASE + SLOT_COUNT - 1`. For access from outside a NAT, forward those
+  ports and set `EXTERNAL_HOST` to the public name.
+- **Docker and ufw**: the firewall rules are inserted at the top of the `FORWARD` and `INPUT` chains
+  and coexist with both.
+- **Uninstall**:
+  ```sh
+  sudo systemctl stop 'microvm@*'
+  sudo systemctl disable --now fcvmd microvm-net
+  sudo /opt/microvm/setup/net-down.sh
+  sudo rm -f /etc/systemd/system/{fcvmd,microvm-net,microvm@}.service \
+             /etc/polkit-1/rules.d/50-microvm.rules /usr/local/bin/fcvm-top
+  sudo systemctl daemon-reload
+  sudo certbot delete --cert-name microvm           # if Let's Encrypt was used
+  sudo rm -rf /opt/microvm /etc/microvm /var/lib/microvm
+  sudo userdel microvm
+  # if ufw is active, remove the "fcvmd API" and "microVM ssh" rules (sudo ufw status numbered)
+  ```
 
-* **VM ssh** is key-only (Ed25519) and can't be brute-forced, so there is no throttling. There is only a
-  kernel-level flood ceiling of `NET_SSH_NEWCONN_PER_MIN=1200` new connections per minute, counted per
-  source IP per VM.
-* Guest sshd allows `MaxStartups 100:30:300` and `MaxSessions 64`.
-* `fcvm ssh` multiplexes over one connection (ControlMaster, 10 min). Agents should do the same:
-  `-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cm-%C`.
-* **API failed auth:** after `AUTH_FAIL_LIMIT` failures per `AUTH_FAIL_WINDOW`, *invalid* requests from
-  that IP get `429` with `Retry-After`. Requests with the valid token are never blocked, so agents
-  behind the same NAT keep working.
-* **API authenticated budget:** `REQ_RATE_PER_SEC=20` with burst 200 per IP. Use `?wait=` long-polls
-  instead of tight polling.
-* **API connections:** `MAX_CONN_PER_IP=64`, `MAX_CONN_TOTAL=512`, plus a kernel flood ceiling
-  (`NET_API_NEWCONN_PER_MIN`).
+## Building
 
-## Security notes
-* **Firecracker jailer** (`USE_JAILER=1`, the default). Each VM runs in its own systemd unit
-  `microvm@<id>.service`:
-  * The jailer builds a chroot (`/var/lib/microvm/jail/firecracker/<id>/root`) with only the VM's disk,
-    kernel and config, plus `/dev/kvm` and `/dev/net/tun`.
-  * It pivots into a private mount namespace and drops to a per-VM uid/gid (`JAIL_UID_BASE+slot`).
-    Firecracker's seccomp filters then apply.
-  * The VM's tap is owned by that uid only, so a compromised VMM can't open another VM's network.
-    It also can't read another VM's disk or any host files.
-  * The daemon stays unprivileged. A polkit rule (`/etc/polkit-1/rules.d/50-microvm.rules`) lets user
-    `microvm` start, stop and kill only `microvm@vm-<10 hex>.service`. All root-side helpers
-    (`setup/jail-*.sh`) validate the VM id and treat the state dir as untrusted.
-  * Not used: `--new-pid-ns` (doesn't fit a systemd service; per-VM uid plus no `/proc` in the jail
-    covers it) and jailer cgroups (the units sit in systemd's cgroups).
-  * Host shutdown stops each VM unit gracefully (Ctrl-Alt-Del, `STOP_GRACE_SECONDS`).
-* All keys are elliptic curve:
-  * per-VM client keys are Ed25519;
-  * each guest's SSH host key is Ed25519 only, generated in the guest at first boot;
-  * the TLS key is ECDSA P-384.
-* Guest sshd accepts only Ed25519 keys and Curve25519 key exchange, preferring the post-quantum hybrids
-  `mlkem768x25519` and `sntrup761x25519`. Ciphers are AEAD only.
-* Private keys live in `/var/lib/microvm/vms/<id>/` (mode 0600, dir 0700). They can be re-fetched
-  until the VM is deleted.
-* The API token is compared in constant time. Failed attempts are delayed 250 ms.
+**Guest image** (no root needed; normally done by the installer):
+
+```sh
+STATE_DIR=$PWD/build MICROVM_CONF=/dev/null scripts/build-image.sh debian-13
+```
+
+The installer uses `build/images/<image>` if present instead of building again.
+
+**Rust binaries**: `client-rs/build-dist.sh` builds `fcvm` and `fcvm-tui` for all client platforms
+into `client/dist/`, and `fcvm-top` for the build host into `bin/`. It needs rustup with the
+`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and
+`x86_64-apple-darwin` targets, [zig](https://ziglang.org/) and
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild). Run the installer afterwards to
+publish the binaries. For development, `cargo build`, `cargo test` and `cargo clippy` work as usual
+in `client-rs/`.
+
+**Testing**: `sudo /opt/microvm/setup/selftest.sh` runs the end-to-end test against the installed
+service. It only deletes VMs it created (and leftovers from interrupted runs, which it recognises
+by names starting with `selftest`).
+
+## Repository layout
+
+| path | contents |
+|---|---|
+| `config/microvm.conf` | configuration template with all settings |
+| `service/fcvmd.py` | API daemon |
+| `scripts/` | image build and per-VM lifecycle scripts (run unprivileged) |
+| `guest/` | files added to the guest image: init script, readiness unit, sshd configuration |
+| `setup/install.sh`, `setup/selftest.sh` | installer and end-to-end test |
+| `setup/net-up.sh`, `setup/net-down.sh` | bridge, tap devices and firewall rules (root) |
+| `setup/jail-*.sh`, `systemd/microvm@.service`, `polkit/` | per-VM jailer units (root) |
+| `setup/tls-*.sh`, `setup/cf-*.py` | Let's Encrypt via Cloudflare DNS-01 |
+| `systemd/` | unit files |
+| `client/` | client installer and the bash client served by fcvmd |
+| `client-rs/` | Rust clients and the host monitor |
+
+## Related projects
+
+These cover overlapping ground and may fit some needs better:
+
+- [ejc3/fcvm](https://github.com/ejc3/fcvm) runs Podman containers inside Firecracker or Cloud
+  Hypervisor VMs, with snapshot-based fast starts, VM cloning and an HTTP API. It works with
+  container images rather than full Debian systems reached over SSH.
+- [NVIDIA OpenShell](https://github.com/NVIDIA/OpenShell) is a policy-enforcing sandbox runtime for
+  AI agents, with its own gateway and CLI.
+- [firecracker-containerd](https://github.com/firecracker-microvm/firecracker-containerd) and
+  [Kata Containers](https://katacontainers.io/) run containers in microVMs through container
+  runtimes.
+- [E2B](https://github.com/e2b-dev/infra) is an open-source sandbox platform built on Firecracker,
+  designed for multi-node deployments.
+- [Fly.io Machines](https://fly.io/docs/machines/) is a hosted service whose API design (asynchronous
+  create with a wait endpoint, a per-host daemon with a persisted state machine) influenced this one.
