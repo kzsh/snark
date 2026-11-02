@@ -1,6 +1,35 @@
-cache/
-build/
-bin/
+# build outputs and downloads (repository root only)
+/build/
+/cache/
+/bin/
+/client/dist/
+/client-rs/target/
 __pycache__/
-client-rs/target/
-client/dist/
+
+# never commit VM images, kernels or archives, wherever they end up
+*.ext4
+*.img
+*.qcow2
+*.raw
+*.iso
+vmlinux*
+*.tar
+*.tar.*
+*.tgz
+*.zst
+
+# never commit keys, tokens or certificates
+*.pem
+*.key
+*.crt
+id_ed25519*
+api-token
+*-token
+*.token
+cloudflare.ini
+.env
+
+# editors / OS
+.DS_Store
+*.swp
+*~
