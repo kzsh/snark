@@ -175,6 +175,20 @@ enum AgentCmd {
     },
     /// Show whether the agent runs and which VM keys it holds
     Status,
+    /// Load all saved VM keys into the running agent
+    Load {
+        /// Wait up to this many seconds for the agent to come up (used by the systemd unit)
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+    },
+    /// Run the agent as a systemd user service, started with your session
+    Install {
+        /// Drop keys from the agent after this long (90s, 15m, 8h, 1d)
+        #[arg(long)]
+        lifetime: Option<String>,
+    },
+    /// Remove the systemd user service
+    Uninstall,
     /// Print shell commands that point SSH_AUTH_SOCK at the agent: eval "$(fcvm agent env)"
     Env,
     /// Stop the agent
@@ -616,6 +630,41 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     println!("fcvm ssh/scp/rsync use it automatically; for other tools: eval \"$(fcvm agent env)\"");
                 }
             }
+            AgentCmd::Load { wait } => {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+                while !cache::agent_alive() {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Error::msg("fcvm agent is not running (fcvm agent start)"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                let mut added = 0;
+                for c in cache::all() {
+                    if cache::agent_add(&c)? {
+                        added += 1;
+                    }
+                }
+                println!("{added} key(s) added");
+            }
+            AgentCmd::Install { lifetime } => {
+                let secs = lifetime
+                    .map(|t| parse_duration(&t))
+                    .transpose()
+                    .map_err(Error::msg)?;
+                let path = cache::agent_install(secs)?;
+                println!("installed {} and started it", path.display());
+                println!(
+                    "the agent now starts with your session; check with: systemctl --user status {}",
+                    cache::AGENT_UNIT
+                );
+            }
+            AgentCmd::Uninstall => {
+                if cache::agent_uninstall()? {
+                    println!("{} stopped and removed", cache::AGENT_UNIT);
+                } else {
+                    println!("{} was not installed", cache::AGENT_UNIT);
+                }
+            }
             AgentCmd::Status => {
                 let alive = cache::agent_alive();
                 let keys: Vec<String> = if alive {
@@ -632,8 +681,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         &json!({"running": alive, "socket": cache::agent_socket(), "vms": keys}),
                     );
                 } else if alive {
+                    let how = if cache::agent_unit_active() {
+                        "systemd user service"
+                    } else {
+                        "started by fcvm"
+                    };
                     println!(
-                        "running at {}; keys for: {}",
+                        "running ({how}) at {}; keys for: {}",
                         cache::agent_socket().display(),
                         if keys.is_empty() {
                             "none".to_string()

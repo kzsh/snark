@@ -339,7 +339,8 @@ fcvm creds [<vm>]                   # save credentials (all running VMs if none 
 fcvm ssh <vm> [ssh options] [-- command]
 fcvm scp <scp arguments>            # VM ids/names as hosts: fcvm scp -r src web:
 fcvm rsync <rsync arguments>        # fcvm rsync -av --delete src/ web:src/
-fcvm agent [start [--lifetime 8h] | status | env | stop]
+fcvm agent [start [--lifetime 8h] | status | load | env | stop]
+fcvm agent install [--lifetime 8h] | uninstall      # run the agent as a systemd user service
 fcvm ssh-config [<vm>]
 fcvm console <vm>
 fcvm start|stop <vm>
@@ -380,6 +381,14 @@ extra. For other tools, `eval "$(fcvm agent env)"` points `SSH_AUTH_SOCK` at fcv
 current shell, and `Include "~/.local/share/fcvm/ssh/config"` in `~/.ssh/config` makes plain
 `ssh <vm>` work. Credentials cached by older versions in `~/.local/share/fcvm/vms/` are moved
 automatically.
+
+By default `fcvm` starts the agent on first use and it runs until `fcvm agent stop` or logout of the
+machine. On Linux, `fcvm agent install` runs it instead as the systemd user service
+`fcvm-agent.service` (`~/.config/systemd/user/`), started with your session and restarted if it
+dies; it loads all saved VM keys when it starts. `fcvm agent start`/`stop` then start and stop that
+service, and `fcvm agent uninstall` removes it. The unit refers to the `fcvm` binary by its current
+path, so run `fcvm agent install` again if the binary moves. macOS has no systemd; there the agent
+is started on demand.
 
 `fcvm-tui` keys: arrows or `j`/`k` select, `c` create, `s` start/stop, `d` delete, `a` LAN access
 (list, add and revoke grants), `l` console,
