@@ -3,8 +3,8 @@
 
 use clap::Parser;
 use fcvm_core::{
-    cache, human_duration, sanitize_terminal_text, Api, Config, CreateOutcome, CreateRequest,
-    Overrides, Vm,
+    cache, human_duration, parse_duration, sanitize_terminal_text, Api, Config, CreateOutcome,
+    CreateRequest, EgressInfo, GrantRequest, Overrides, Vm,
 };
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
@@ -47,6 +47,8 @@ enum Msg {
     Error(String),
     Console(String, Result<String, String>),
     SshReady(Result<cache::Cached, String>),
+    /// egress info for a VM, plus an optional status message (e.g. "allowed ...")
+    Egress(String, Result<EgressInfo, String>, Option<String>),
 }
 
 #[derive(PartialEq)]
@@ -59,7 +61,20 @@ enum Mode {
     },
     ConfirmDelete(String),
     Create(Form),
+    Egress(EgressPanel),
     Help,
+}
+
+/// Network access panel for one VM: list LAN grants, add (input line) and revoke.
+#[derive(PartialEq)]
+struct EgressPanel {
+    id: String,
+    info: Option<EgressInfo>,
+    sel: usize,
+    /// Some while typing a new grant: "IP:PORT[-PORT][/udp] [ttl]"
+    input: Option<String>,
+    /// text of an allow request in flight; put back into `input` if the server rejects it
+    pending: Option<String>,
 }
 
 #[derive(PartialEq)]
@@ -204,6 +219,28 @@ impl App {
                 }
                 Err(e) => self.error(format!("console: {e}")),
             },
+            Msg::Egress(id, r, note) => {
+                if let Mode::Egress(p) = &mut self.mode {
+                    if p.id == id {
+                        match r {
+                            Ok(info) => {
+                                p.pending = None;
+                                p.sel = p.sel.min(info.grants.len().saturating_sub(1));
+                                p.info = Some(info);
+                            }
+                            Err(e) => {
+                                p.input = p.pending.take().or(p.input.take());
+                                self.status = Some((e, true, Instant::now()));
+                                return;
+                            }
+                        }
+                    }
+                }
+                if let Some(n) = note {
+                    self.info(n);
+                }
+                self.refresh();
+            }
             Msg::SshReady(Ok(c)) => self.pending_ssh = Some(c),
             Msg::SshReady(Err(e)) => self.error(format!("ssh: {e}")),
         }
@@ -255,6 +292,7 @@ impl App {
                 }
                 self.mode = Mode::Console { id, text, scroll };
             }
+            Mode::Egress(p) => return self.on_egress_key(k, p),
             Mode::Create(mut form) => match k.code {
                 KeyCode::Esc => self.info("create cancelled"),
                 KeyCode::Enter => match form.request() {
@@ -294,6 +332,93 @@ impl App {
                 _ => self.mode = Mode::Create(form),
             },
         }
+        true
+    }
+
+    fn load_egress(&self, id: &str, note: Option<String>) {
+        let id = id.to_string();
+        self.spawn(move |api| {
+            let r = api
+                .egress(&id)
+                .map_err(|e| format!("network access {id}: {e}"));
+            Msg::Egress(id, r, note)
+        });
+    }
+
+    fn on_egress_key(&mut self, k: KeyEvent, mut p: EgressPanel) -> bool {
+        if let Some(mut input) = p.input.take() {
+            match k.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    // "IP:PORT[/udp] [ttl]"
+                    let mut words = input.split_whitespace();
+                    let spec = words.next().unwrap_or("");
+                    let ttl = words.next().map(parse_duration).transpose();
+                    match (GrantRequest::parse(spec), ttl, words.next()) {
+                        (Ok(mut req), Ok(ttl), None) => {
+                            req.ttl_seconds = ttl;
+                            req.note = "fcvm-tui".into();
+                            p.pending = Some(input.clone());
+                            let id = p.id.clone();
+                            self.info(format!("allowing {spec}..."));
+                            self.spawn(move |api| match api.grant(&id, &req) {
+                                Ok((g, info)) => Msg::Egress(
+                                    id,
+                                    Ok(info),
+                                    Some(format!("allowed {} ({})", g.target(), g.id)),
+                                ),
+                                Err(e) => Msg::Egress(id, Err(format!("allow: {e}")), None),
+                            });
+                        }
+                        (Err(e), _, _) | (_, Err(e), _) => {
+                            self.error(e);
+                            p.input = Some(input);
+                        }
+                        (_, _, Some(_)) => {
+                            self.error("expected: IP:PORT[/udp] [ttl]");
+                            p.input = Some(input);
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    p.input = Some(input);
+                }
+                KeyCode::Char(c) => {
+                    if input.len() < 64 {
+                        input.push(c);
+                    }
+                    p.input = Some(input);
+                }
+                _ => p.input = Some(input),
+            }
+            self.mode = Mode::Egress(p);
+            return true;
+        }
+        let n = p.info.as_ref().map(|i| i.grants.len()).unwrap_or(0);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => return true,
+            KeyCode::Up | KeyCode::Char('k') => p.sel = p.sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Char('a') | KeyCode::Char('n') | KeyCode::Char('+') => {
+                p.input = Some(String::new())
+            }
+            KeyCode::Char('r') => self.load_egress(&p.id, None),
+            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Char('-') => {
+                if let Some(g) = p.info.as_ref().and_then(|i| i.grants.get(p.sel)).cloned() {
+                    let id = p.id.clone();
+                    self.info(format!("revoking {}...", g.target()));
+                    self.spawn(move |api| match api.revoke(&id, Some(&g.id)) {
+                        Ok(info) => {
+                            Msg::Egress(id, Ok(info), Some(format!("revoked {}", g.target())))
+                        }
+                        Err(e) => Msg::Egress(id, Err(format!("revoke: {e}")), None),
+                    });
+                }
+            }
+            _ => {}
+        }
+        self.mode = Mode::Egress(p);
         true
     }
 
@@ -340,6 +465,18 @@ impl App {
                         }
                         s => self.error(format!("{id} is {s}")),
                     }
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(v) = sel {
+                    self.mode = Mode::Egress(EgressPanel {
+                        id: v.id.clone(),
+                        info: None,
+                        sel: 0,
+                        input: None,
+                        pending: None,
+                    });
+                    self.load_egress(&v.id, None);
                 }
             }
             KeyCode::Char('l') => {
@@ -393,7 +530,7 @@ fn ui(f: &mut Frame, app: &mut App) {
     let [header, body, details, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(5),
-        Constraint::Length(9),
+        Constraint::Length(10),
         Constraint::Length(1),
     ])
     .areas(f.area());
@@ -554,6 +691,15 @@ fn ui(f: &mut Frame, app: &mut App) {
                     },
                 ),
                 kv(
+                    "lan",
+                    if v.egress.is_empty() {
+                        "no access   (a: manage)".to_string()
+                    } else {
+                        let t: Vec<String> = v.egress.iter().map(|g| g.target()).collect();
+                        format!("{}   (a: manage)", t.join(", "))
+                    },
+                ),
+                kv(
                     "expires",
                     match v.expires_in_secs() {
                         Some(s) if s > 0 => format!("in {}", human_duration(s as u64)),
@@ -584,7 +730,7 @@ fn ui(f: &mut Frame, app: &mut App) {
             Line::from(Span::styled(format!(" {m}"), if *err { Style::new().red().bold() } else { Style::new().cyan() }))
         }
         _ => Line::from(
-            " ↑↓ select  ⏎ ssh  c create  s start/stop  d delete  l console  r refresh  ? help  q quit".dark_gray(),
+            " ↑↓ select  ⏎ ssh  c create  s start/stop  d delete  a lan access  l console  r refresh  ? help  q quit".dark_gray(),
         ),
     };
     f.render_widget(Paragraph::new(footer_line), footer);
@@ -593,8 +739,8 @@ fn ui(f: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::Table => {}
         Mode::Help => {
-            let area = popup(f.area(), 66, 16);
-            let t = "\n  ↑/↓ j/k   select VM\n  Enter/o   ssh into VM (TUI resumes on exit)\n  c / n     create VM (form)\n  s         start / stop\n  d / Del   delete (confirm)\n  l         console + provisioning log\n  r         refresh now\n  q / Esc   quit\n\n  States refresh every interval (1s while any VM is busy).\n  Spinner = busy: queued/provisioning/starting/stopping/deleting";
+            let area = popup(f.area(), 66, 17);
+            let t = "\n  ↑/↓ j/k   select VM\n  Enter/o   ssh into VM (TUI resumes on exit)\n  c / n     create VM (form)\n  s         start / stop\n  d / Del   delete (confirm)\n  a         LAN access: allow / revoke ip:port grants\n  l         console + provisioning log\n  r         refresh now\n  q / Esc   quit\n\n  States refresh every interval (1s while any VM is busy).\n  Spinner = busy: queued/provisioning/starting/stopping/deleting";
             f.render_widget(Clear, area);
             f.render_widget(
                 Paragraph::new(t).block(Block::bordered().title(" help ")),
@@ -642,6 +788,7 @@ fn ui(f: &mut Frame, app: &mut App) {
                 area,
             );
         }
+        Mode::Egress(p) => render_egress(f, p),
         Mode::Console { id, text, scroll } => {
             let area = f.area().inner(ratatui::layout::Margin::new(2, 1));
             f.render_widget(Clear, area);
@@ -655,6 +802,84 @@ fn ui(f: &mut Frame, app: &mut App) {
             );
         }
     }
+}
+
+fn render_egress(f: &mut Frame, p: &EgressPanel) {
+    let n = p.info.as_ref().map(|i| i.grants.len()).unwrap_or(0) as u16;
+    let area = popup(f.area(), 80, n.max(1) + 10);
+    let dim = Style::new().dark_gray();
+    let mut lines: Vec<Line> = vec![];
+    match &p.info {
+        None => lines.push(Line::from(" loading...".dark_gray())),
+        Some(info) => {
+            let private = info.policy.get("private").map(String::as_str);
+            lines.push(Line::from(vec![
+                Span::styled(" internet ", dim),
+                Span::raw(info.policy.get("internet").cloned().unwrap_or_default()),
+                Span::styled("   private networks ", dim),
+                Span::raw(if private == Some("grants") {
+                    "only through grants"
+                } else {
+                    "open"
+                }),
+                Span::styled("   grantable ", dim),
+                Span::raw(if info.grantable.is_empty() {
+                    "none".to_string()
+                } else {
+                    info.grantable.join(", ")
+                }),
+                Span::styled(
+                    format!("   {}/{} used", info.grants.len(), info.max_grants),
+                    dim,
+                ),
+            ]));
+            lines.push(Line::from(""));
+            if info.grants.is_empty() {
+                lines.push(Line::from(" no LAN access granted".dark_gray()));
+            }
+            for (i, g) in info.grants.iter().enumerate() {
+                let exp = match g.expires_in_secs() {
+                    Some(s) if s > 0 => format!("expires in {}", human_duration(s as u64)),
+                    Some(_) => "expiring".into(),
+                    None => "until revoked".into(),
+                };
+                let row = format!("{:<26} {:<18} {:<11} {}", g.target(), exp, g.id, g.note);
+                lines.push(if i == p.sel && p.input.is_none() {
+                    Line::from(Span::styled(
+                        format!("▶{row}"),
+                        Style::new().bg(Color::Rgb(40, 44, 60)).bold(),
+                    ))
+                } else {
+                    Line::from(format!(" {row}"))
+                });
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    match &p.input {
+        Some(s) => {
+            lines.push(Line::from(vec![
+                Span::styled(" allow ", Style::new().cyan().bold()),
+                Span::styled(format!("{s}▏"), Style::new().bold()),
+            ]));
+            lines.push(Line::from(
+                " IP:PORT or IP:LOW-HIGH, /udp for UDP, optional ttl:  10.0.0.5:445 2h".dark_gray(),
+            ));
+            lines.push(Line::from(" Enter allow   Esc cancel".dark_gray()));
+        }
+        None => {
+            lines.push(Line::from(""));
+            lines.push(Line::from(""));
+            lines.push(Line::from(
+                " a allow   d revoke   ↑↓ select   r reload   Esc close".dark_gray(),
+            ));
+        }
+    }
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(format!(" LAN access {} ", p.id))),
+        area,
+    );
 }
 
 fn popup(area: Rect, w: u16, h: u16) -> Rect {
