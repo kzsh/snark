@@ -18,9 +18,13 @@ API (all /v1 routes need `Authorization: Bearer <token>`):
   GET    /v1/vms/{id}/console            last 64 KiB of serial console + provisioning log
   POST   /v1/vms/{id}/start | /stop
   DELETE /v1/vms/{id}
+  GET    /v1/vms/{id}/egress              egress grants, policy and grantable networks
+  POST   /v1/vms/{id}/egress              {"dest","ports","proto","ttl_seconds","note"}: allow a LAN ip:port
+  DELETE /v1/vms/{id}/egress[/{grant_id}] revoke one grant, or all
 """
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -41,6 +45,8 @@ MAX_WAIT = 600
 ID_RE = re.compile(r"^vm-[0-9a-f]{10}$")
 IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{0,64}$")
+GRANT_ID_RE = re.compile(r"^g-[0-9a-f]{8}$")
+PORTS_RE = re.compile(r"^([1-9][0-9]{0,4})(?:-([1-9][0-9]{0,4}))?$")
 
 
 def log(msg):
@@ -97,6 +103,11 @@ class Config:
         self.req_burst = g("REQ_BURST", 200)
         self.conn_per_ip = g("MAX_CONN_PER_IP", 64)
         self.conn_total = g("MAX_CONN_TOTAL", 512)
+        self.no_network = c.get("NO_NETWORK", "0") == "1"
+        self.block_private = c.get("BLOCK_PRIVATE_NETS", "1") == "1"
+        self.egress_grant_nets = c.get("EGRESS_GRANT_NETS", "lan")
+        self.egress_max = g("EGRESS_MAX_GRANTS_PER_VM", 32)
+        self.egress_file = os.path.join(self.state_dir, "egress", "rules")
 
 
 class ApiError(Exception):
@@ -181,7 +192,7 @@ class RateLimiter:
 
 class Manager:
     PERSIST = ("id", "name", "status", "desired", "image", "vcpus", "mem_mib", "disk_gib", "user",
-               "slot", "created_at", "ready_at", "expires_at", "error", "boot_seconds")
+               "slot", "created_at", "ready_at", "expires_at", "error", "boot_seconds", "egress")
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -191,6 +202,12 @@ class Manager:
         self.procs = {}  # vm id -> running script Popen
         self.pool = ThreadPoolExecutor(max_workers=max(2, cfg.max_parallel))
         os.makedirs(cfg.vms_dir, exist_ok=True)
+        self.egress_lock = threading.Lock()
+        # slots that have grants in the firewall according to the last rules file written; a slot
+        # whose VM is gone but whose grants may still be applied is not handed to a new VM
+        self.egress_applied = self.egress_file_slots()
+        self.egress_dirty = True
+        self.egress_retry_at = 0.0
 
     # ---------- persistence ----------
     def vm_dir(self, vid):
@@ -202,7 +219,7 @@ class Manager:
             return
         tmp = os.path.join(d, ".state.json.tmp")
         with open(tmp, "w") as f:
-            json.dump({k: vm.get(k) for k in self.PERSIST}, f, indent=1)
+            json.dump({k: vm.get(k) for k in self.PERSIST} | {"egress": vm.get("egress") or []}, f, indent=1)
         os.replace(tmp, os.path.join(d, "state.json"))
 
     def update(self, vm, **kw):
@@ -319,6 +336,7 @@ class Manager:
 
     def public(self, vm):
         out = {k: vm.get(k) for k in self.PERSIST}
+        out["egress"] = vm.get("egress") or []
         if vm.get("slot") is not None:
             out["ssh_host"] = self.cfg.external_host
             out["ssh_port"] = self.cfg.ssh_port_base + vm["slot"]
@@ -384,6 +402,7 @@ class Manager:
 
         with self.cond:
             used = {v["slot"] for v in self.vms.values() if v.get("slot") is not None}
+            used |= self.egress_applied  # grants of a deleted VM not yet removed from the firewall
             free = [s for s in range(self.cfg.slot_count) if s not in used]
             if not free:
                 raise ApiError(503, "no free vm slots")
@@ -395,7 +414,8 @@ class Manager:
             now = time.time()
             vm = dict(id=vid, name=name, status="queued", desired="running", image=image,
                       user=self.cfg.guest_user, slot=free[0], created_at=now, ready_at=None,
-                      expires_at=(now + ttl) if ttl else None, error=None, boot_seconds=None, **vals)
+                      expires_at=(now + ttl) if ttl else None, error=None, boot_seconds=None,
+                      egress=[], **vals)
             d = self.vm_dir(vid)
             os.makedirs(d, mode=0o700)
             with open(os.path.join(d, "params.env"), "w") as f:
@@ -490,6 +510,12 @@ class Manager:
                            env=dict(os.environ, MICROVM_CONF=self.cfg.path))
         if os.path.isdir(d):
             subprocess.run(["rm", "-rf", "--one-file-system", d])
+        if vm.get("egress"):
+            vm["egress"] = []
+            try:
+                self.egress_sync()
+            except Exception as e:
+                log(f"{vid}: removing egress grants failed, slot {vm.get('slot')} held until it succeeds: {e}")
         with self.cond:
             self.vms.pop(vid, None)
             self.cond.notify_all()
@@ -518,6 +544,204 @@ class Manager:
             "private_key": priv, "public_key": pub, "host_keys": hostkeys, "known_hosts": kh,
             "ssh_command": f"ssh -i {vid}.key -o UserKnownHostsFile={vid}.known_hosts -p {port} {user}@{host}",
         }
+
+    # ---------- egress grants ----------
+    # Guests reach the internet freely; private ranges (BLOCK_PRIVATE_NETS) only through per-VM
+    # grants of one destination IP + protocol + port (range). fcvmd writes all grants to
+    # EGRESS_FILE and starts microvm-egress.service, whose root helper (setup/egress-apply.sh)
+    # validates the file and atomically replaces the FCVM-EGRESS chain.
+
+    def guest_ip(self, slot):
+        return f"{self.cfg.subnet_prefix}.{self.cfg.slot_ip_offset + slot}"
+
+    def egress_file_slots(self):
+        slots = set()
+        try:
+            with open(self.cfg.egress_file) as f:
+                for line in f:
+                    parts = line.split()
+                    if parts and parts[0].startswith(self.cfg.subnet_prefix + "."):
+                        slots.add(int(parts[0].rsplit(".", 1)[1]) - self.cfg.slot_ip_offset)
+        except (FileNotFoundError, ValueError):
+            pass
+        return slots
+
+    @staticmethod
+    def _ip_lines(args):
+        try:
+            return subprocess.run(["ip", "-4", "-o"] + args, capture_output=True, text=True,
+                                  timeout=10).stdout.splitlines()
+        except Exception:
+            return []
+
+    def host_addresses(self):
+        out = set()
+        for line in self._ip_lines(["addr", "show"]):
+            m = re.search(r"\binet (\d+\.\d+\.\d+\.\d+)/", line)
+            if m:
+                out.add(ipaddress.IPv4Address(m.group(1)))
+        return out
+
+    def grantable_networks(self):
+        """EGRESS_GRANT_NETS resolved to networks; "lan" = subnets of the default-route interfaces."""
+        nets = []
+        for item in re.split(r"[\s,]+", self.cfg.egress_grant_nets.strip()):
+            if not item:
+                continue
+            if item == "lan":
+                devs = set()
+                for line in self._ip_lines(["route", "show", "default"]):
+                    m = re.search(r"\bdev (\S+)", line)
+                    if m:
+                        devs.add(m.group(1))
+                for dev in sorted(devs):
+                    for line in self._ip_lines(["route", "show", "dev", dev, "scope", "link", "proto", "kernel"]):
+                        try:
+                            nets.append(ipaddress.IPv4Network(line.split()[0]))
+                        except (ValueError, IndexError):
+                            pass
+            else:
+                try:
+                    nets.append(ipaddress.IPv4Network(item, strict=False))
+                except ValueError:
+                    log(f"ignoring invalid EGRESS_GRANT_NETS entry {item!r}")
+        guest_net = ipaddress.IPv4Network(f"{self.cfg.subnet_prefix}.0/24")
+        return [n for n in dict.fromkeys(nets) if not n.overlaps(guest_net)]
+
+    def egress_info(self, vm):
+        now = time.time()
+        return {
+            "vm_id": vm["id"],
+            "guest_ip": self.guest_ip(vm["slot"]) if vm.get("slot") is not None else None,
+            "grants": [g for g in vm.get("egress") or [] if not g.get("expires_at") or g["expires_at"] > now],
+            "policy": {"internet": "open", "private": "grants" if self.cfg.block_private else "open"},
+            "grantable": [str(n) for n in self.grantable_networks()],
+            "max_grants": self.cfg.egress_max,
+        }
+
+    def _parse_grant(self, req):
+        if not isinstance(req, dict):
+            raise ApiError(400, "body must be a JSON object")
+        unknown = set(req) - {"dest", "ports", "proto", "ttl_seconds", "note"}
+        if unknown:
+            raise ApiError(400, f"unknown fields: {sorted(unknown)}")
+        try:
+            dest = ipaddress.IPv4Address(str(req.get("dest", "")).strip())
+        except ValueError:
+            raise ApiError(400, "dest must be an IPv4 address")
+        nets = self.grantable_networks()
+        net = next((n for n in nets if dest in n), None)
+        if net is None:
+            raise ApiError(400, f"{dest} is not in a grantable network {[str(n) for n in nets]} (EGRESS_GRANT_NETS)")
+        if net.prefixlen < 31 and dest in (net.network_address, net.broadcast_address):
+            raise ApiError(400, f"{dest} is the network or broadcast address of {net}")
+        if dest in self.host_addresses():
+            raise ApiError(400, f"{dest} is an address of this host; guests cannot be given access to the host")
+        proto = req.get("proto", "tcp")
+        if proto not in ("tcp", "udp"):
+            raise ApiError(400, "proto must be tcp or udp")
+        ports = req.get("ports")
+        if isinstance(ports, int) and not isinstance(ports, bool):
+            ports = str(ports)
+        m = PORTS_RE.match(ports) if isinstance(ports, str) else None
+        lo, hi = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else (0, 0)
+        if not m or not (1 <= lo <= hi <= 65535):
+            raise ApiError(400, "ports must be a port (1-65535) or a range like 8000-8100")
+        ttl = req.get("ttl_seconds", 0)
+        if not isinstance(ttl, int) or isinstance(ttl, bool) or ttl < 0:
+            raise ApiError(400, "ttl_seconds must be a non-negative integer")
+        note = req.get("note", "")
+        if not isinstance(note, str) or len(note) > 200 or any(not c.isprintable() for c in note):
+            raise ApiError(400, "note must be printable text of at most 200 characters")
+        return {"proto": proto, "dest": str(dest), "ports": str(lo) if lo == hi else f"{lo}-{hi}",
+                "ttl": ttl, "note": note}
+
+    def egress_add(self, vid, req):
+        g = self._parse_grant(req)
+        vm = self.get(vid)
+        with self.egress_lock:
+            if vm["status"] == "deleting" or vm.get("slot") is None:
+                raise ApiError(409, f"vm is {vm['status']}")
+            now = time.time()
+            old = list(vm.get("egress") or [])
+            grants = [x for x in old if not x.get("expires_at") or x["expires_at"] > now]
+            expires = (now + g["ttl"]) if g["ttl"] else None
+            existing = next((x for x in grants if (x["proto"], x["dest"], x["ports"]) ==
+                             (g["proto"], g["dest"], g["ports"])), None)
+            if existing:
+                grant = dict(existing, expires_at=expires, note=g["note"] or existing.get("note", ""))
+                grants = [grant if x is existing else x for x in grants]
+                created = False
+            else:
+                if len(grants) >= self.cfg.egress_max:
+                    raise ApiError(409, f"vm already has {len(grants)} grants (EGRESS_MAX_GRANTS_PER_VM)")
+                grant = {"id": "g-" + secrets.token_hex(4), "proto": g["proto"], "dest": g["dest"],
+                         "ports": g["ports"], "created_at": now, "expires_at": expires, "note": g["note"]}
+                grants.append(grant)
+                created = True
+            self._egress_commit(vm, grants, old)
+        log(f"{vid}: egress {'granted' if created else 'renewed'} {grant['id']} "
+            f"{grant['proto']} {grant['dest']}:{grant['ports']}" + (f" ttl={g['ttl']}s" if g["ttl"] else ""))
+        return grant, created
+
+    def egress_revoke(self, vid, grant_id=None):
+        vm = self.get(vid)
+        with self.egress_lock:
+            old = list(vm.get("egress") or [])
+            if grant_id is None:
+                grants = []
+            else:
+                grants = [x for x in old if x["id"] != grant_id]
+                if len(grants) == len(old):
+                    raise ApiError(404, "no such grant")
+            self._egress_commit(vm, grants, old)
+        log(f"{vid}: egress revoked {grant_id or 'all'}")
+
+    def _egress_commit(self, vm, grants, old):
+        """Persist + apply under egress_lock; on failure restore the previous grants."""
+        self.update(vm, egress=grants)
+        try:
+            self._egress_apply_locked()
+        except Exception as e:
+            self.update(vm, egress=old)
+            try:
+                self._egress_apply_locked()
+            except Exception:
+                pass
+            raise ApiError(500, f"applying firewall rules failed: {e}")
+
+    def egress_sync(self):
+        with self.egress_lock:
+            self._egress_apply_locked()
+
+    def _egress_apply_locked(self):
+        now = time.time()
+        lines, slots = [], set()
+        with self.lock:
+            vms = list(self.vms.values())
+        for vm in sorted(vms, key=lambda v: v.get("slot") or 0):
+            if vm.get("slot") is None:
+                continue
+            for g in vm.get("egress") or []:
+                if g.get("expires_at") and g["expires_at"] <= now:
+                    continue
+                lines.append(f"{self.guest_ip(vm['slot'])} {g['proto']} {g['dest']} {g['ports']}\n")
+                slots.add(vm["slot"])
+        path = self.cfg.egress_file
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write("# generated by fcvmd: <guest-ip> <proto> <dest-ip> <port>[-<port>]\n" + "".join(lines))
+        os.replace(tmp, path)
+        self.egress_applied |= slots  # conservative until the apply below succeeds
+        if not self.cfg.no_network:
+            r = subprocess.run(["systemctl", "start", "--no-ask-password", "microvm-egress.service"],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                self.egress_dirty = True
+                raise RuntimeError((r.stderr or r.stdout).strip()[-300:] or f"exit {r.returncode}")
+        self.egress_applied = slots
+        self.egress_dirty = False
 
     # ---------- client distribution (public, no secrets) ----------
     PLATFORMS = ("linux-x86_64", "linux-aarch64", "darwin-arm64", "darwin-x86_64")
@@ -589,6 +813,21 @@ class Manager:
                 now = time.time()
                 with self.lock:
                     vms = list(self.vms.values())
+                expired = [(vm["id"], g["id"]) for vm in vms for g in vm.get("egress") or []
+                           if g.get("expires_at") and now > g["expires_at"]]
+                if expired or (self.egress_dirty and time.monotonic() >= self.egress_retry_at):
+                    with self.egress_lock:
+                        for vm in vms:
+                            keep = [g for g in vm.get("egress") or [] if not g.get("expires_at") or now <= g["expires_at"]]
+                            if len(keep) != len(vm.get("egress") or []):
+                                self.update(vm, egress=keep)
+                        try:
+                            self._egress_apply_locked()
+                            for vid, gid in expired:
+                                log(f"{vid}: egress grant {gid} expired")
+                        except Exception as e:
+                            self.egress_retry_at = time.monotonic() + 60
+                            log(f"egress apply failed (retrying in 60s): {e}")
                 alive = self.alive_set() if any(v["status"] == "running" for v in vms) else set()
                 for vm in vms:
                     if vm.get("expires_at") and now > vm["expires_at"] and vm["status"] != "deleting":
@@ -763,6 +1002,17 @@ def make_handler(mgr, expected_auth, limiter):
                         return self.send_json(200, mgr.credentials(vid))
                     if rest == ["console"] and method == "GET":
                         return self.send_text(200, mgr.console(vid))
+                    if rest == ["egress"] and method == "GET":
+                        return self.send_json(200, mgr.egress_info(mgr.get(vid)))
+                    if rest == ["egress"] and method == "POST":
+                        grant, created = mgr.egress_add(vid, self.body())
+                        return self.send_json(201 if created else 200,
+                                              {"grant": grant, **mgr.egress_info(mgr.get(vid))})
+                    if rest[:1] == ["egress"] and method == "DELETE" and len(rest) <= 2:
+                        if len(rest) == 2 and not GRANT_ID_RE.match(rest[1]):
+                            raise ApiError(404, "no such grant")
+                        mgr.egress_revoke(vid, rest[1] if len(rest) == 2 else None)
+                        return self.send_json(200, mgr.egress_info(mgr.get(vid)))
                     if rest == ["start"] and method == "POST":
                         return self.send_json(202, {"vm": mgr.public(mgr.start(vid))})
                     if rest == ["stop"] and method == "POST":
