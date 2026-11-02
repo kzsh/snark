@@ -72,6 +72,33 @@ for dst in "$GATEWAY_IP" "$lan_ip"; do
         *) bad "isolation probe to $dst inconclusive (ssh into guest failed)" ;;
     esac
 done
+# LAN egress grants, probed against the default gateway (a LAN peer). A dropped connection times out
+# (rc 124); any TCP answer, even a refusal (rc 1), means the path is open.
+if [ "${BLOCK_PRIVATE_NETS:-1}" = 1 ]; then
+    gw=$(ip -4 route show default | awk '{print $3; exit}')
+    lanprobe() { "${S[@]}" "timeout 4 bash -c 'exec 3<>/dev/tcp/$gw/80' 2>/dev/null; echo rc=\$?" 2>/dev/null | tail -1; }
+    case "$(lanprobe)" in
+        rc=124) ok "guest cannot reach LAN peer $gw:80 without a grant" ;;
+        rc=0|rc=1) bad "guest reaches LAN peer $gw:80 without a grant" ;;
+        *) bad "LAN probe inconclusive (ssh into guest failed)" ;;
+    esac
+    code=$("${C[@]}" -o "$W/g.json" -w '%{http_code}' -d "{\"dest\":\"$gw\",\"ports\":80,\"ttl_seconds\":300,\"note\":\"selftest\"}" "$U/v1/vms/$id/egress")
+    if [ "$code" = 201 ]; then
+        ok "egress grant $gw:80/tcp created"
+        case "$(lanprobe)" in
+            rc=0|rc=1) ok "guest reaches $gw:80 with the grant" ;;
+            rc=124) echo "NOTE: no answer from $gw:80 even with the grant (the router may drop silently); rules: $(iptables -S FCVM-EGRESS | grep -c ACCEPT) grant(s) in FCVM-EGRESS" ;;
+            *) bad "LAN probe with grant inconclusive" ;;
+        esac
+        "${C[@]}" -X DELETE "$U/v1/vms/$id/egress" >/dev/null
+        [ "$(lanprobe)" = rc=124 ] && ok "revoked grant: $gw:80 unreachable again" || bad "guest still reaches $gw:80 after revoke"
+    else
+        bad "egress grant for $gw:80 failed: HTTP $code $(jq -r .error "$W/g.json" 2>/dev/null)"
+    fi
+    hip=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}')
+    code=$("${C[@]}" -o /dev/null -w '%{http_code}' -d "{\"dest\":\"$hip\",\"ports\":22}" "$U/v1/vms/$id/egress")
+    [ "$code" = 400 ] && ok "egress grant to the host itself ($hip) refused" || bad "egress grant to host address: HTTP $code"
+fi
 NEG=(-o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR)
 e=$(ssh -i "$W/key" "${NEG[@]}" -p "$port" "root@$target" true 2>&1) && bad "root login allowed" || { grep -q 'Permission denied' <<<"$e" && ok "root ssh login refused" || bad "root login test inconclusive: $e"; }
 

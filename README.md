@@ -22,6 +22,7 @@ runtime or a general-purpose VM manager.
 - [Clients](#clients)
 - [Monitoring](#monitoring)
 - [Guests](#guests)
+- [LAN access](#lan-access)
 - [Security model](#security-model)
 - [Rate limiting](#rate-limiting)
 - [Operations](#operations)
@@ -51,7 +52,9 @@ host:22000+N ── DNAT ──▶ 172.30.0.(10+N):22
   Firecracker, puts it in a private mount namespace and drops it to a uid derived from the VM's slot.
 - **Networking** is set up once at boot by root (`setup/net-up.sh`): a bridge, a fixed pool of tap
   devices (one per slot, each owned by that slot's uid), NAT for guest egress, and a DNAT rule per
-  slot so that host port `22000+N` reaches the SSH server of the VM in slot `N`.
+  slot so that host port `22000+N` reaches the SSH server of the VM in slot `N`. Guests can reach
+  the internet but not private networks, except for individual LAN addresses and ports granted per
+  VM through the API ([LAN access](#lan-access)).
 - **The guest image** is built without root from the official Debian genericcloud image
   (`scripts/build-image.sh`): the root partition is extracted and modified offline with `debugfs`.
   cloud-init is disabled; instead a small init script reads per-VM settings (IP, user, public key,
@@ -87,6 +90,8 @@ Default paths on the host:
 - Private keys of VMs stay on the host and can be fetched again until the VM is deleted.
 - The API server is Python's `http.server` with TLS, authentication and rate limits. It has been
   used on a LAN; for exposure to the internet a reverse proxy in front of it is advisable.
+- Outbound internet access from guests is not restricted yet. LAN access is per destination; IPv6
+  is not supported for guests.
 - Only Debian images are supported (`debian-13` by default, `debian-12` can be built).
 - There is no snapshotting, live migration, GPU support or resizing of existing VMs.
 - The end-to-end test (`setup/selftest.sh`) needs root and KVM. There is no CI yet.
@@ -148,7 +153,9 @@ The file in `config/` documents every setting. The ones most likely to need chan
 | `SLOT_COUNT` | `64` | maximum number of VMs (one tap device and one port each) |
 | `SUBNET_PREFIX` | `172.30.0` | /24 used for guests on the bridge |
 | `GUEST_DNS` | `1.1.1.1,9.9.9.9` | resolvers configured in guests |
-| `BLOCK_PRIVATE_NETS` | `1` | guests cannot reach the host, RFC 1918 ranges or link-local |
+| `BLOCK_PRIVATE_NETS` | `1` | guests cannot reach the host, RFC 1918 ranges or link-local, except through LAN grants |
+| `EGRESS_GRANT_NETS` | `lan` | networks LAN grants may point into; `lan` = the host's local subnets, or CIDRs |
+| `EGRESS_MAX_GRANTS_PER_VM` | `32` | LAN grants per VM |
 | `DEFAULT_VCPUS` / `DEFAULT_MEM_MIB` / `DEFAULT_DISK_GIB` | `2` / `2048` / `10` | VM size when not requested |
 | `MAX_VCPUS` / `MAX_MEM_MIB` / `MAX_DISK_GIB` | `8` / `16384` / `100` | per-VM limits |
 | `MAX_TOTAL_MEM_MIB` | `30720` | sum of memory across all VMs (`0` = unlimited) |
@@ -216,6 +223,10 @@ All `/v1` routes require `Authorization: Bearer <token>`. Responses are JSON.
 | `POST` | `/v1/vms/{id}/stop` | graceful shutdown; disk, keys and port are kept |
 | `POST` | `/v1/vms/{id}/start` | start a stopped VM |
 | `DELETE` | `/v1/vms/{id}` | stop and delete everything, also during provisioning |
+| `GET` | `/v1/vms/{id}/egress` | LAN grants, egress policy and grantable networks |
+| `POST` | `/v1/vms/{id}/egress` | grant access to a LAN IP and port (range); `201`, or `200` if an identical grant existed (its TTL and note are updated) |
+| `DELETE` | `/v1/vms/{id}/egress/{grant_id}` | revoke one grant |
+| `DELETE` | `/v1/vms/{id}/egress` | revoke all grants of the VM |
 | `GET` | `/v1/images` | available images and the default |
 | `GET` | `/healthz` | liveness, no authentication |
 
@@ -249,6 +260,26 @@ Credentials response:
   "host_keys": ["ssh-ed25519 AAAA..."],
   "known_hosts": "[vm.example.com]:22000 ssh-ed25519 AAAA...\n",
   "ssh_command": "ssh -i vm-3f9c1a02b7.key -o UserKnownHostsFile=vm-3f9c1a02b7.known_hosts -p 22000 debian@vm.example.com"
+}
+```
+
+Grant request (`proto` defaults to `tcp`, `ttl_seconds` to 0 = until revoked or the VM is deleted):
+
+```json
+{"dest": "192.168.1.20", "ports": "445", "proto": "tcp", "ttl_seconds": 7200, "note": "file share"}
+```
+
+Egress response (the `POST` response also contains the `grant`):
+
+```json
+{
+  "vm_id": "vm-3f9c1a02b7",
+  "guest_ip": "172.30.0.10",
+  "grants": [{"id": "g-5be0c2a1", "proto": "tcp", "dest": "192.168.1.20", "ports": "445",
+              "created_at": 1767312000.0, "expires_at": 1767319200.0, "note": "file share"}],
+  "policy": {"internet": "open", "private": "grants"},
+  "grantable": ["192.168.1.0/24"],
+  "max_grants": 32
 }
 ```
 
@@ -300,6 +331,9 @@ fcvm ssh <vm> [ssh options] [-- command]
 fcvm ssh-config [<vm>]
 fcvm console <vm>
 fcvm start|stop <vm>
+fcvm allow <vm> IP:PORT[-PORT][/udp]... [--ttl 2h] [--note TEXT]   # prompts for targets if none given
+fcvm revoke <vm> <grant-id|IP:PORT[/udp]>... | --all
+fcvm grants <vm>
 fcvm rm <vm>...
 fcvm images | config | login
 ```
@@ -310,7 +344,8 @@ multiplexed per VM (`ControlMaster`, kept for 10 minutes). The file `~/.local/sh
 is kept up to date; adding `Include ~/.local/share/fcvm/ssh_config` to `~/.ssh/config` makes plain
 `ssh`, `scp` and `rsync` work with VM IDs and names.
 
-`fcvm-tui` keys: arrows or `j`/`k` select, `c` create, `s` start/stop, `d` delete, `l` console,
+`fcvm-tui` keys: arrows or `j`/`k` select, `c` create, `s` start/stop, `d` delete, `a` LAN access
+(list, add and revoke grants), `l` console,
 `Enter` SSH into the selected VM (the TUI resumes afterwards), `r` refresh, `?` help, `q` quit.
 
 `client/fcvm.sh` is an older bash client (needs curl and jq), served at `/fcvm.sh` for platforms
@@ -330,7 +365,7 @@ the journal and the state directory directly, so it also works while fcvmd is no
   expiry, slots and memory budget in use, failed authentications and `429` responses in the last hour
 - per VM: state, slot, port, Firecracker PID and uid, CPU, resident memory, allocated and used disk,
   network rates from its tap device, established SSH connections (when the kernel exposes the
-  conntrack table), uptime, TTL; Firecracker processes without a VM record are listed as `orphan`
+  conntrack table), LAN grants, uptime, TTL; Firecracker processes without a VM record are listed as `orphan`
 - the selected VM's details or live serial console (`Tab`), and the fcvmd and VM unit journal (`a`
   shows HTTP access lines)
 - `s` stop/start, `R` restart, `d` delete (via the API, using the server's token)
@@ -341,7 +376,8 @@ the journal and the state directory directly, so it also works while fcvmd is no
 - user `debian` with passwordless sudo; no password login, no root login over SSH
 - a single Ed25519 SSH host key, generated in the guest at first boot
 - static IP on the bridge, DNS from `GUEST_DNS`, outbound internet through NAT
-- no access to the host, other guests, or private and link-local ranges (with `BLOCK_PRIVATE_NETS=1`)
+- no access to the host, other guests, or private and link-local ranges (with `BLOCK_PRIVATE_NETS=1`),
+  except LAN destinations granted to the VM
 - the root filesystem grows to the requested disk size on first boot
 
 Images can be rebuilt or added while VMs are running; existing VMs keep their own disks:
@@ -350,6 +386,38 @@ Images can be rebuilt or added while VMs are running; existing VMs keep their ow
 sudo -u microvm env TMPDIR=/var/lib/microvm/tmp /opt/microvm/scripts/build-image.sh debian-13
 sudo -u microvm env TMPDIR=/var/lib/microvm/tmp /opt/microvm/scripts/build-image.sh debian-12
 ```
+
+## LAN access
+
+By default a guest can reach the internet but nothing on the host's local network. Access to
+individual LAN machines is granted per VM, per destination IP, protocol (TCP or UDP) and port or
+port range, and can be revoked at any time:
+
+```sh
+fcvm allow web 192.168.1.20:445 --ttl 2h --note "file share"
+fcvm allow web 192.168.1.30:8000-8100 192.168.1.30:5353/udp
+fcvm grants web
+fcvm revoke web 192.168.1.20:445        # or a grant id, or --all
+```
+
+`fcvm allow <vm>` without targets lists the current grants and prompts for new ones; in `fcvm-tui`,
+`a` opens the same view for the selected VM.
+
+- Destinations must lie in `EGRESS_GRANT_NETS`, by default the subnets of the host's default-route
+  interfaces. The host's own addresses and the network and broadcast addresses are refused.
+- Grants take effect immediately and are checked on every packet the guest sends, so revoking one
+  (or its TTL expiring) also cuts connections that are already open.
+- Grants are kept while the VM is stopped and removed when it is deleted. They survive restarts of
+  fcvmd and of the host.
+- Guest traffic is NATed: LAN machines see connections from the host's address. A service that
+  trusts clients by IP will trust the VM like the host itself.
+- Broadcast and multicast (mDNS, SSDP, NetBIOS discovery) do not reach guests; address peers by IP
+  or by names resolvable through `GUEST_DNS`.
+
+fcvmd, which is unprivileged, writes all grants to `/var/lib/microvm/egress/rules` and starts
+`microvm-egress.service` (allowed by the polkit rule). That unit runs `setup/egress-apply.sh` as
+root, which validates the file and atomically replaces the `FCVM-EGRESS` firewall chain; an invalid
+file revokes all grants.
 
 ## Security model
 
@@ -360,14 +428,15 @@ and are not trusted beyond it.
   components are the network setup at boot, the per-VM jailer units and their helper scripts
   (`setup/jail-*.sh`), which validate the VM ID and treat everything under the state directory as
   untrusted input. The polkit rule allows the `microvm` user to start, stop and kill only units named
-  `microvm@vm-<10 hex digits>.service`.
+  `microvm@vm-<10 hex digits>.service`, and to start `microvm-egress.service`.
 - **VM isolation.** Each Firecracker process runs with its own uid and gid, in a chroot containing
   only that VM's disk, kernel and configuration plus `/dev/kvm` and `/dev/net/tun`, in a private mount
   namespace, with Firecracker's seccomp filters. Its tap device can only be opened by its uid. The
   daemon grants the jailed uid access to the VM's files with ACLs. The jailer's PID namespace and
   cgroup features are not used; the units live in systemd's cgroups.
 - **Network.** Guests can reach the internet but not the host, other guests (bridge ports are
-  isolated) or private ranges. Only TCP port 22 of each guest is reachable from outside, through the
+  isolated) or private ranges, except LAN destinations explicitly granted to that VM (checked per
+  packet, revocable). The root helper that applies grants treats the grants file as untrusted. Only TCP port 22 of each guest is reachable from outside, through the
   host's DNAT port for that slot.
 - **Keys.** All keys are elliptic-curve: per-VM client keys and guest host keys are Ed25519, the TLS
   key is ECDSA P-384. Guest sshd accepts only Ed25519 public keys, uses Curve25519 key exchange
@@ -414,7 +483,7 @@ each command through a separate `ssh host command`.
   sudo systemctl stop 'microvm@*'
   sudo systemctl disable --now fcvmd microvm-net
   sudo /opt/microvm/setup/net-down.sh
-  sudo rm -f /etc/systemd/system/{fcvmd,microvm-net,microvm@}.service \
+  sudo rm -f /etc/systemd/system/{fcvmd,microvm-net,microvm-egress,microvm@}.service \
              /etc/polkit-1/rules.d/50-microvm.rules /usr/local/bin/fcvm-top
   sudo systemctl daemon-reload
   sudo certbot delete --cert-name microvm           # if Let's Encrypt was used
@@ -442,8 +511,12 @@ into `client/dist/`, and `fcvm-top` for the build host into `bin/`. It needs rus
 to generate `THIRD-PARTY-LICENSES`. Run the installer afterwards to publish the binaries. For development, `cargo build`, `cargo test` and `cargo clippy` work as usual
 in `client-rs/`.
 
-**Testing**: `sudo /opt/microvm/setup/selftest.sh` runs the end-to-end test against the installed
-service. It only deletes VMs it created (and leftovers from interrupted runs, which it recognises
+**Testing**: `tests/firewall.sh` checks the firewall rules (isolation, LAN grants, revocation) with
+real connections between network namespaces; it changes nothing on the host and runs without root if
+bubblewrap is installed. `SNARK_TEST_LAN_IP` sets the host's LAN address in the test (private, outside
+the VM subnet), e.g. `SNARK_TEST_LAN_IP=192.168.77.10 tests/firewall.sh`; with sudo, pass it after
+`sudo`. `sudo /opt/microvm/setup/selftest.sh` runs the end-to-end test against the
+installed service, including a LAN grant to the default gateway. It only deletes VMs it created (and leftovers from interrupted runs, which it recognises
 by names starting with `selftest`).
 
 ## Repository layout
@@ -456,11 +529,13 @@ by names starting with `selftest`).
 | `guest/` | files added to the guest image: init script, readiness unit, sshd configuration |
 | `setup/install.sh`, `setup/selftest.sh` | installer and end-to-end test |
 | `setup/net-up.sh`, `setup/net-down.sh` | bridge, tap devices and firewall rules (root) |
+| `setup/egress-apply.sh`, `systemd/microvm-egress.service` | applies per-VM LAN grants (root) |
 | `setup/jail-*.sh`, `systemd/microvm@.service`, `polkit/` | per-VM jailer units (root) |
 | `setup/tls-*.sh`, `setup/cf-*.py` | Let's Encrypt via Cloudflare DNS-01 |
 | `systemd/` | unit files |
 | `client/` | client installer and the bash client served by fcvmd |
 | `client-rs/` | Rust clients and the host monitor |
+| `tests/` | firewall test in network namespaces |
 
 ## Related projects
 
