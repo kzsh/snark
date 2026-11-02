@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # usage: vm-stop.sh <vm-dir> [graceful-timeout-seconds]
 # Graceful: Ctrl-Alt-Del (guest shuts down; firecracker exits on reboot=k), then force.
 # grace 0 = kill immediately.

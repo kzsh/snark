@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! fcvm-tui: live dashboard of fcvmd VMs (jobs) and their states.
 
 use clap::Parser;

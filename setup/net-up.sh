@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Root-only, run at boot by microvm-net.service. Idempotent.
 # Creates bridge + a pool of persistent tap devices owned by the service user,
 # NAT for guest egress, DNAT host:SSH_PORT_BASE+N -> guest N:22, and isolation rules.

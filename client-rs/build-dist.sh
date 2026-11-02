@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Build static release binaries for all client platforms into ../client/dist/<platform>/.
 # Needs: rustup targets + zig + cargo-zigbuild (see README).
 set -euo pipefail

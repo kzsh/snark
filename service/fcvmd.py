@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """fcvmd - tiny HTTP(S) API that provisions Firecracker Debian microVMs with per-VM SSH credentials.
 
 All VM work is done by the shell scripts in ../scripts; this daemon handles auth, the

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! fcvm-top: btop-style live monitor for an fcvmd microVM host. Run on the server (sudo).
 
 mod collect;

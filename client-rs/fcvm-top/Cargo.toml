@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 [package]
 name = "fcvm-top"
 description = "fcvm-top: btop-style host monitor for the fcvmd microVM server (runs on the server)"

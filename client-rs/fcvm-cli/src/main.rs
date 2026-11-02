@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! fcvm: command-line client for the fcvmd Firecracker microVM API.
 
 use clap::{Args, Parser, Subcommand};

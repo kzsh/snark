@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # fcvm - client for the fcvmd microVM API.
 #   install: curl -fsSL https://<server>:8443/fcvm -o ~/.local/bin/fcvm && chmod +x ~/.local/bin/fcvm
 #   auth:    export FCVM_TOKEN=<token>   (or put it in ~/.config/fcvm/token, mode 600)
@@ -11,7 +12,7 @@
 #   fcvm ssh <id> [cmd...]           # ssh using saved files (connection is multiplexed/reused for 10 min)
 #   fcvm list | images | console <id> | start <id> | stop <id> | delete <id>
 set -euo pipefail
-usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; }
+usage() { awk 'NR>1 && /^#/ {if (/SPDX-License-Identifier/) next; sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; }
 FCVM_DEFAULT_URL="__FCVM_DEFAULT_URL__"   # filled in by the server when downloaded from /fcvm
 cmd=${1:-help}; shift || true
 case "$cmd" in help|-h|--help) usage; exit 0 ;; esac

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Root, ExecStop: ask the guest to shut down (Ctrl-Alt-Del -> firecracker exits on reboot=k), wait.
 . "$(dirname "$0")/jail-common.sh"
 GRACE=${STOP_GRACE_SECONDS:-15}

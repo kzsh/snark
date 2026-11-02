@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # First-boot / every-boot guest configuration for microvm-host VMs.
 # All per-VM settings arrive on the kernel command line as fcvm.* parameters:
 #   fcvm.ip=172.30.0.10/24 fcvm.gw=172.30.0.1 fcvm.dns=1.1.1.1,9.9.9.9

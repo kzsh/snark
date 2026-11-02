@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # usage: vm-create.sh <vm-dir>   (vm-dir must contain params.env)
 # Prepares disk + ssh credentials + firecracker config, then boots via vm-start.sh.
 . "$(dirname "$0")/vm-lib.sh"

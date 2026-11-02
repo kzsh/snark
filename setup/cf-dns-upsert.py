@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Upsert a DNS-only A record on Cloudflare.  usage: cf-dns-upsert.py <credentials.ini> <fqdn> <ipv4>
 
 Finds the zone by trying successively shorter suffixes of <fqdn>. Lookups that fail (e.g. 403 for names

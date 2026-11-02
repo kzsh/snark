@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # shellcheck shell=bash
 # Shared by the root-only jail-*.sh helpers. Treats everything under STATE_DIR as untrusted
 # (it is writable by the unprivileged service user).

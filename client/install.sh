@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # fcvm client installer:   curl -fsSL __FCVM_DEFAULT_URL__/install.sh | sh
 #   FCVM_INSTALL_DIR=...   install location (default ~/.local/bin)
 #   FCVM_TOKEN=...         also save the API token (otherwise run `fcvm login` afterwards)

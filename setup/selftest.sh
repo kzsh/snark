@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # End-to-end test against the running fcvmd: create VM (sync), ssh in with strict host key
 # checking, check egress + isolation, test async job flow, delete. No secrets are printed.
 # usage: selftest.sh [token-file]   (default /etc/microvm/api-token; needs read access)

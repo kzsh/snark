@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Shared client library for the fcvmd Firecracker microVM API.
 //!
 //! * [`config`]: resolve server URL / token / TLS settings (flags > env > config files > URL baked

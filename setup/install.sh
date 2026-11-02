@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # One-time (re-runnable) installer. Run as root from the repo:  sudo ./setup/install.sh [--no-selftest]
 # Installs to /opt/microvm, config in /etc/microvm, state in /var/lib/microvm, service user 'microvm'.
 set -euo pipefail

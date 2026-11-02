@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # usage: vm-start.sh <vm-dir>
 # Launches firecracker (jailed systemd unit, or detached process), waits for the guest to report
 # ready + sshd reachable. Writes <vm-dir>/hostkeys.pub (guest ssh host public keys).

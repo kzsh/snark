@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Local credential cache: `$DATA/fcvm/vms/<id>/{id_ed25519,known_hosts,meta.json}` plus a generated
 //! `$DATA/fcvm/ssh_config` (Include it from ~/.ssh/config to use plain ssh/scp/rsync with VM ids/names).
 

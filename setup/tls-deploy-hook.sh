@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # certbot deploy hook: install the renewed cert where fcvmd (user microvm) can read it, then hot-reload.
 set -euo pipefail
 . "${MICROVM_CONF:-/etc/microvm/microvm.conf}"

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Root-only. Obtain/renew a publicly trusted ECDSA P-384 certificate for ACME_DOMAIN from Let's Encrypt
 # using the DNS-01 challenge on Cloudflare, optionally upserting the A record first.
 # Renewal: certbot.timer (from the certbot package) runs `certbot renew`; the saved deploy hook

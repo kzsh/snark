@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Root-only. Removes everything net-up.sh created. Safe to run repeatedly.
 set -uo pipefail
 . "${MICROVM_CONF:-/etc/microvm/microvm.conf}"

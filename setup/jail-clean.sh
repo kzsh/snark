@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Root, ExecStopPost (and before start): remove root-created jail artifacts (device nodes, binary copy,
 # pid file, api socket) so the unprivileged service user can delete/reuse the VM directory.
 . "$(dirname "$0")/jail-common.sh"

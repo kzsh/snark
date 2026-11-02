@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Data collection from the server's own files: microvm.conf, VM state dirs, /proc, /sys, systemd.
 
 use fcvm_core::Vm;

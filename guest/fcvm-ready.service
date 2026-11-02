@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 [Unit]
 Description=microvm-host readiness signal (reports ssh host keys on serial console)
 After=ssh.service fcvm-init.service systemd-networkd.service

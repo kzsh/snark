@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Configuration resolution, in priority order:
 //!   url:   --url / FCVM_URL > $CONFIG/fcvm/url > URL baked into this binary by the serving fcvmd
 //!   token: --token / FCVM_TOKEN > FCVM_TOKEN_FILE > $CONFIG/fcvm/token

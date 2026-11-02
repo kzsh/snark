@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Build a Firecracker-ready Debian image without root:
 #   - Firecracker CI guest kernel (vmlinux)
 #   - root partition extracted from the official Debian genericcloud image,

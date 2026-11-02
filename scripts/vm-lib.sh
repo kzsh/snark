@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # shellcheck shell=bash
 # Common helpers for vm-*.sh. Each VM has a metadata directory containing params.env:
 #   VM_ID SLOT IMAGE VCPUS MEM_MIB DISK_GIB GUEST_USER

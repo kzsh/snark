@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 [package]
 name = "fcvm-core"
 description = "Shared library for the fcvmd microVM API clients (config, HTTP/TLS, types, credential cache)"

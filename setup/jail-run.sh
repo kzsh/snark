@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Root, ExecStart of microvm@<id>.service: exec the firecracker jailer for one VM.
 . "$(dirname "$0")/jail-common.sh"
 SLOT=$(sed -n 's/^SLOT=\([0-9]\{1,4\}\)$/\1/p' "$VMD/params.env" | head -1)
