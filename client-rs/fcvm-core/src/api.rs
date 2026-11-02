@@ -206,6 +206,32 @@ impl Api {
         Self::vm_from(&self.json("DELETE", &format!("/v1/vms/{id}"), None, 0)?.1)
     }
 
+    pub fn egress(&self, id: &str) -> Result<EgressInfo> {
+        let (_, v) = self.json("GET", &format!("/v1/vms/{id}/egress"), None, 0)?;
+        serde_json::from_value(v).map_err(|e| Error::msg(format!("unexpected response: {e}")))
+    }
+
+    /// Returns the grant (new, or the existing identical one with its expiry renewed) and the
+    /// VM's updated egress info.
+    pub fn grant(&self, id: &str, req: &GrantRequest) -> Result<(EgressGrant, EgressInfo)> {
+        let body = serde_json::to_value(req).map_err(|e| Error::msg(e.to_string()))?;
+        let (_, v) = self.json("POST", &format!("/v1/vms/{id}/egress"), Some(&body), 0)?;
+        let grant = serde_json::from_value(v.get("grant").cloned().unwrap_or(Value::Null))
+            .map_err(|e| Error::msg(format!("unexpected response: {e}")))?;
+        let info = serde_json::from_value(v).map_err(|e| Error::msg(e.to_string()))?;
+        Ok((grant, info))
+    }
+
+    /// Revoke one grant, or all of the VM's grants with `None`.
+    pub fn revoke(&self, id: &str, grant_id: Option<&str>) -> Result<EgressInfo> {
+        let path = match grant_id {
+            Some(g) => format!("/v1/vms/{id}/egress/{g}"),
+            None => format!("/v1/vms/{id}/egress"),
+        };
+        let (_, v) = self.json("DELETE", &path, None, 0)?;
+        serde_json::from_value(v).map_err(|e| Error::msg(e.to_string()))
+    }
+
     /// Accept a VM id or a VM name (must be unique).
     pub fn resolve(&self, ident: &str) -> Result<String> {
         if is_vm_id(ident) {
