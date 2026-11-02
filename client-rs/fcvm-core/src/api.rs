@@ -232,6 +232,55 @@ impl Api {
         serde_json::from_value(v).map_err(|e| Error::msg(e.to_string()))
     }
 
+    pub fn whoami(&self) -> Result<Whoami> {
+        let (_, v) = self.json("GET", "/v1/whoami", None, 0)?;
+        serde_json::from_value(v).map_err(|e| Error::msg(format!("unexpected response: {e}")))
+    }
+
+    /// Admin only.
+    pub fn clients(&self) -> Result<ClientList> {
+        let (_, v) = self.json("GET", "/v1/clients", None, 0)?;
+        serde_json::from_value(v).map_err(|e| Error::msg(format!("unexpected response: {e}")))
+    }
+
+    /// Admin only. `replace` issues a new token to an existing client (the old one stops working).
+    pub fn add_client(&self, name: &str, replace: bool) -> Result<NewClient> {
+        let body = serde_json::json!({"name": name, "replace": replace});
+        let (_, v) = self.json("POST", "/v1/clients", Some(&body), 0)?;
+        serde_json::from_value(v).map_err(|e| Error::msg(format!("unexpected response: {e}")))
+    }
+
+    /// Admin only. Fails with 409 if the client owns VMs, unless `delete_vms`.
+    pub fn remove_client(&self, ident: &str, delete_vms: bool) -> Result<Vec<String>> {
+        let path = format!("/v1/clients/{ident}?delete_vms={}", u8::from(delete_vms));
+        let (_, v) = self.json("DELETE", &path, None, 0)?;
+        Ok(v.get("deleted_vms")
+            .and_then(|d| serde_json::from_value(d.clone()).ok())
+            .unwrap_or_default())
+    }
+
+    /// Admin only. `client` = None gives the VM to the admin.
+    pub fn transfer(&self, id: &str, client: Option<&str>) -> Result<Vm> {
+        let body = serde_json::json!({ "client": client });
+        Self::vm_from(
+            &self
+                .json("POST", &format!("/v1/vms/{id}/owner"), Some(&body), 0)?
+                .1,
+        )
+    }
+
+    /// True if the configured token is a client token (not the admin token).
+    pub fn is_client_token(&self) -> bool {
+        self.config.token.starts_with(CLIENT_TOKEN_PREFIX)
+    }
+
+    /// Same server and TLS settings with a different token.
+    pub fn with_token(&self, token: &str) -> Result<Api> {
+        let mut c = self.config.clone();
+        c.token = token.trim().to_string();
+        Api::new(c)
+    }
+
     /// Accept a VM id or a VM name (must be unique).
     pub fn resolve(&self, ident: &str) -> Result<String> {
         if is_vm_id(ident) {

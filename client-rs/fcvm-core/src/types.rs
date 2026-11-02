@@ -41,6 +41,12 @@ pub struct Vm {
     pub guest_ip: Option<String>,
     #[serde(default)]
     pub credentials_ready: bool,
+    /// Client id that owns the VM (None = created with the admin token).
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Owner's client name, "admin", or "<id> (removed)".
+    #[serde(default)]
+    pub owner_name: Option<String>,
     /// LAN egress grants (see [`EgressGrant`]). `null` in older state files.
     #[serde(default, deserialize_with = "null_as_default")]
     pub egress: Vec<EgressGrant>,
@@ -181,6 +187,93 @@ pub fn parse_duration(s: &str) -> std::result::Result<u64, String> {
     num.parse::<u64>()
         .map(|n| n * mult)
         .map_err(|_| format!("bad duration '{s}' (e.g. 90s, 15m, 2h, 1d)"))
+}
+
+/// A registered client computer (`GET /v1/clients`, `GET /v1/whoami`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct ClientInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub created_at: Option<f64>,
+    #[serde(default)]
+    pub last_used_at: Option<f64>,
+    #[serde(default)]
+    pub last_ip: Option<String>,
+    /// Number of VMs owned (only in `GET /v1/clients`).
+    #[serde(default)]
+    pub vms: Option<u32>,
+}
+
+/// `GET /v1/whoami`
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct Whoami {
+    /// "admin" or "client"
+    pub role: String,
+    #[serde(default)]
+    pub client: Option<ClientInfo>,
+}
+
+impl Whoami {
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
+    /// "admin" or the client name
+    pub fn label(&self) -> String {
+        match &self.client {
+            Some(c) => c.name.clone(),
+            None => self.role.clone(),
+        }
+    }
+}
+
+/// `GET /v1/clients`
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ClientList {
+    pub clients: Vec<ClientInfo>,
+    /// VMs owned by the admin token
+    #[serde(default)]
+    pub admin_vms: u32,
+}
+
+/// `POST /v1/clients`: the token is only ever returned here.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NewClient {
+    pub client: ClientInfo,
+    pub token: String,
+    #[serde(default)]
+    pub replaced: bool,
+}
+
+/// Client tokens start with this prefix; anything else is treated as the admin token.
+pub const CLIENT_TOKEN_PREFIX: &str = "fcvmc_";
+
+/// Turn a hostname into a valid client name ([a-z0-9][a-z0-9._-]{0,31}).
+pub fn client_name_from_host(host: &str) -> String {
+    let mut s: String = host
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    s = s
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_string();
+    s.truncate(32);
+    if s.is_empty() {
+        "client".into()
+    } else {
+        s
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -338,6 +431,18 @@ mod tests {
         assert!(v.egress.is_empty());
         let v: Vm = serde_json::from_str(r#"{"id":"vm-0123456789","status":"running"}"#).unwrap();
         assert!(v.egress.is_empty());
+    }
+
+    #[test]
+    fn client_names() {
+        assert_eq!(
+            client_name_from_host("Sams-MacBook-Pro.local"),
+            "sams-macbook-pro"
+        );
+        assert_eq!(client_name_from_host("zephyrus\n"), "zephyrus");
+        assert_eq!(client_name_from_host("--weird host!"), "weird-host-");
+        assert_eq!(client_name_from_host(""), "client");
+        assert_eq!(client_name_from_host(&"x".repeat(50)).len(), 32);
     }
 
     #[test]
