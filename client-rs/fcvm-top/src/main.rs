@@ -706,6 +706,18 @@ fn render_details(f: &mut Frame, app: &App, area: Rect) {
                 ),
             ));
             l.push(kv(
+                "lan",
+                if v.egress.is_empty() {
+                    "no grants".to_string()
+                } else {
+                    v.egress
+                        .iter()
+                        .map(|g| g.target())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            ));
+            l.push(kv(
                 "process",
                 format!(
                     "pid {}  uid {}  {} threads  unit {}",
