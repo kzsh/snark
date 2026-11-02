@@ -657,6 +657,13 @@ def make_handler(mgr, expected_auth, limiter):
                             pass
                 return self.send_json(200, {"install": f"curl -fsSL {mgr.server_url()}/install.sh | sh",
                                             "platforms": idx})
+            if len(parts) == 2 and parts[0] == "dl" and parts[1] in ("LICENSE", "NOTICE", "THIRD-PARTY-LICENSES"):
+                path = os.path.join(mgr.cfg.home, "client", "dist", parts[1])
+                try:
+                    with open(path, "rb") as f:
+                        return self.send_bytes(200, f.read(), "text/plain; charset=utf-8")
+                except FileNotFoundError:
+                    raise ApiError(404, "not available on this server")
             if len(parts) == 3 and parts[0] == "dl":
                 plat, name = parts[1], parts[2]
                 want_sha = name.endswith(".sha256")

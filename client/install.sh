@@ -27,10 +27,13 @@ for B in fcvm fcvm-tui; do
     chmod 755 "$TMP/$B"
     mv -f "$TMP/$B" "$DIR/$B"
 done
+LIC="${XDG_DATA_HOME:-$HOME/.local/share}/fcvm/licenses"
+mkdir -p "$LIC"
+for F in LICENSE NOTICE THIRD-PARTY-LICENSES; do curl -fsSL "$URL/dl/$F" -o "$LIC/$F" || true; done
 CFG="${XDG_CONFIG_HOME:-$HOME/.config}/fcvm"
 mkdir -p "$CFG" && chmod 700 "$CFG"
 printf '%s\n' "$URL" > "$CFG/url"
 if [ -n "${FCVM_TOKEN:-}" ]; then (umask 077 && printf '%s\n' "$FCVM_TOKEN" > "$CFG/token"); fi
-echo "installed fcvm + fcvm-tui ($P) to $DIR, server $URL"
+echo "installed fcvm + fcvm-tui ($P) to $DIR, server $URL (licenses: $LIC)"
 case ":$PATH:" in *":$DIR:"*) ;; *) echo "note: $DIR is not on your PATH" ;; esac
 [ -s "$CFG/token" ] || echo "next: fcvm login     (paste the API token)"

@@ -1,0 +1,20 @@
+THIRD-PARTY LICENSES
+====================
+
+The fcvm, fcvm-tui and fcvm-top binaries are licensed under the Apache License 2.0
+(see LICENSE and NOTICE). They statically include the third-party components below,
+which are distributed under their own licenses.
+
+Overview:
+{{#each overview}}  {{count}} x {{{name}}} ({{id}})
+{{/each}}
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{id}})
+
+Used by:
+{{#each used_by}}  - {{crate.name}} {{crate.version}}{{#if crate.repository}}  {{crate.repository}}{{/if}}
+{{/each}}
+--------------------------------------------------------------------------------
+{{{text}}}
+{{/each}}

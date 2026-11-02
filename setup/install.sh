@@ -23,6 +23,7 @@ install -m 0644 "$SRC"/guest/* /opt/microvm/guest/
 install -m 0755 "$SRC"/setup/*.sh /opt/microvm/setup/
 install -m 0755 "$SRC"/setup/cf-dns-upsert.py /opt/microvm/setup/
 install -m 0644 "$SRC"/setup/jail-common.sh /opt/microvm/setup/
+install -m 0644 "$SRC"/LICENSE "$SRC"/NOTICE /opt/microvm/
 install -m 0755 "$SRC"/client/fcvm.sh "$SRC"/client/install.sh /opt/microvm/client/
 rm -f /opt/microvm/client/fcvm   # old bash client location (now served as /fcvm.sh)
 if [ -d "$SRC/client/dist" ]; then

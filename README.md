@@ -28,6 +28,7 @@ runtime or a general-purpose VM manager.
 - [Building](#building)
 - [Repository layout](#repository-layout)
 - [Related projects](#related-projects)
+- [License](#license)
 
 ## How it works
 
@@ -436,8 +437,9 @@ The installer uses `build/images/<image>` if present instead of building again.
 into `client/dist/`, and `fcvm-top` for the build host into `bin/`. It needs rustup with the
 `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and
 `x86_64-apple-darwin` targets, [zig](https://ziglang.org/) and
-[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild). Run the installer afterwards to
-publish the binaries. For development, `cargo build`, `cargo test` and `cargo clippy` work as usual
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), and
+[cargo-about](https://github.com/EmbarkStudios/cargo-about) (`cargo install cargo-about --features cli`)
+to generate `THIRD-PARTY-LICENSES`. Run the installer afterwards to publish the binaries. For development, `cargo build`, `cargo test` and `cargo clippy` work as usual
 in `client-rs/`.
 
 **Testing**: `sudo /opt/microvm/setup/selftest.sh` runs the end-to-end test against the installed
@@ -476,3 +478,18 @@ These cover overlapping ground and may fit some needs better:
   designed for multi-node deployments.
 - [Fly.io Machines](https://fly.io/docs/machines/) is a hosted service whose API design (asynchronous
   create with a wait endpoint, a per-host daemon with a persisted state machine) influenced this one.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+The repository contains only this project's own code. Things it downloads or builds at install time
+keep their own licenses: Firecracker (Apache-2.0), the Debian image (various free licenses) and the
+guest kernel (GPL-2.0). These are used on the host and not redistributed by this project; if you
+publish built images, their licenses apply to you.
+
+The prebuilt client binaries statically link Rust crates, the Rust standard library and, on Linux,
+musl libc, all under permissive licenses (Apache-2.0, MIT, ISC, BSD-3-Clause, Zlib, Unicode-3.0,
+CDLA-Permissive-2.0). `client-rs/build-dist.sh` generates `THIRD-PARTY-LICENSES` with
+[cargo-about](https://github.com/EmbarkStudios/cargo-about); fcvmd serves it with `LICENSE` and
+`NOTICE` under `/dl/`, and the client installer saves all three to `~/.local/share/fcvm/licenses/`.
