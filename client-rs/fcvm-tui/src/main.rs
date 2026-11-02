@@ -49,6 +49,7 @@ enum Msg {
     SshReady(Result<cache::Cached, String>),
     /// egress info for a VM, plus an optional status message (e.g. "allowed ...")
     Egress(String, Result<EgressInfo, String>, Option<String>),
+    Whoami(String),
 }
 
 #[derive(PartialEq)]
@@ -134,6 +135,8 @@ struct App {
     pending_ssh: Option<cache::Cached>,
     interval: Duration,
     tick: usize,
+    /// "admin" or the client name, once known
+    identity: Option<String>,
 }
 
 impl App {
@@ -241,6 +244,7 @@ impl App {
                 }
                 self.refresh();
             }
+            Msg::Whoami(s) => self.identity = Some(s),
             Msg::SshReady(Ok(c)) => self.pending_ssh = Some(c),
             Msg::SshReady(Err(e)) => self.error(format!("ssh: {e}")),
         }
@@ -530,7 +534,7 @@ fn ui(f: &mut Frame, app: &mut App) {
     let [header, body, details, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(5),
-        Constraint::Length(10),
+        Constraint::Length(11),
         Constraint::Length(1),
     ])
     .areas(f.area());
@@ -547,7 +551,11 @@ fn ui(f: &mut Frame, app: &mut App) {
             " fcvm ",
             Style::new().bg(Color::Blue).fg(Color::White).bold(),
         ),
-        Span::raw(format!(" {}  ", app.api.config.url)),
+        Span::raw(format!(
+            " {} as {}  ",
+            app.api.config.url,
+            app.identity.as_deref().unwrap_or("…")
+        )),
         Span::styled(
             format!("{} running", count("running")),
             status_style("running"),
@@ -690,6 +698,7 @@ fn ui(f: &mut Frame, app: &mut App) {
                         format!("fcvm ssh {}   (Enter here)", v.id)
                     },
                 ),
+                kv("owner", v.owner_name.clone().unwrap_or_else(|| "-".into())),
                 kv(
                     "lan",
                     if v.egress.is_empty() {
@@ -894,6 +903,13 @@ fn popup(area: Rect, w: u16, h: u16) -> Rect {
 
 fn run(mut terminal: DefaultTerminal, mut app: App, rx: Receiver<Msg>) -> std::io::Result<()> {
     app.refresh();
+    app.spawn(|api| {
+        Msg::Whoami(
+            api.whoami()
+                .map(|w| w.label())
+                .unwrap_or_else(|_| "?".into()),
+        )
+    });
     let mut last_tick = Instant::now();
     loop {
         terminal.draw(|f| ui(f, &mut app))?;
@@ -972,6 +988,7 @@ fn main() {
         pending_ssh: None,
         interval: Duration::from_secs(cli.interval.max(1)),
         tick: 0,
+        identity: None,
     };
     let terminal = ratatui::init();
     let r = run(terminal, app, rx);

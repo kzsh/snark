@@ -264,6 +264,21 @@ impl Collector {
             s.notes
                 .push(format!("cannot read {} (run with sudo)", vms_dir.display()));
         }
+        // client id -> name, for the owner column (clients.json is written by fcvmd)
+        let client_names: HashMap<String, String> =
+            fs::read_to_string(state_dir.join("clients.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("clients").and_then(|c| c.as_array()).cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|c| {
+                    Some((
+                        c.get("id")?.as_str()?.to_string(),
+                        c.get("name")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect();
         for e in entries {
             let id = e.file_name().to_string_lossy().to_string();
             if !fcvm_core::is_vm_id(&id) {
@@ -271,7 +286,17 @@ impl Collector {
             }
             let vm: Option<Vm> = fs::read_to_string(e.path().join("state.json"))
                 .ok()
-                .and_then(|t| serde_json::from_str(&t).ok());
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .map(|mut v: Vm| {
+                    v.owner_name = Some(match &v.owner {
+                        None => "admin".into(),
+                        Some(o) => client_names
+                            .get(o)
+                            .cloned()
+                            .unwrap_or_else(|| format!("{o} (removed)")),
+                    });
+                    v
+                });
             let mut row = VmRow {
                 id: id.clone(),
                 ..Default::default()

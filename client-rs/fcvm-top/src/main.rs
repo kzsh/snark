@@ -695,6 +695,10 @@ fn render_details(f: &mut Frame, app: &App, area: Rect) {
                 Span::raw("  "),
                 Span::styled(v.status.clone(), status_style(&v.status)),
                 Span::raw(format!("  desired {}", v.desired.as_deref().unwrap_or("-"))).dark_gray(),
+                Span::raw(format!(
+                    "  owner {}",
+                    v.owner_name.as_deref().unwrap_or("-")
+                )),
             ]));
             l.push(kv(
                 "guest",
