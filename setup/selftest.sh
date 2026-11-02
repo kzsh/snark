@@ -151,7 +151,12 @@ if [ -n "$PLAT" ] && [ -x "/opt/microvm/client/dist/$PLAT/fcvm" ]; then
         if [ -n "$rid" ]; then
             o1=$("${FC[@]}" ssh "$rid" -o BatchMode=yes -o ConnectTimeout=10 -- hostname 2>&1); o2=$("${FC[@]}" ssh selftest-rust -o BatchMode=yes -- uname -s 2>&1)
             [ "$o1" = "$rid" ] && [ "$o2" = Linux ] && ok "rust client: fcvm ssh (strict host keys, multiplexed, by id and by name)" || bad "rust client ssh: '$o1' / '$o2'"
+            echo "selftest-$rid" > "$RC/up.txt"
+            if "${FC[@]}" scp -q -o BatchMode=yes "$RC/up.txt" selftest-rust:up.txt && "${FC[@]}" scp -q -o BatchMode=yes "$rid:up.txt" "$RC/down.txt" \
+                && cmp -s "$RC/up.txt" "$RC/down.txt"; then ok "rust client: fcvm scp to and from the VM (by name and id)"; else bad "rust client scp round trip"; fi
+            "${FC[@]}" agent status 2>/dev/null | grep -q "$rid" && ok "rust client: VM key loaded in fcvm's own agent" || bad "rust client: key not in fcvm agent"
             "${FC[@]}" rm "$rid" >/dev/null 2>&1 && ok "rust client: fcvm rm" || bad "rust client rm"
+            "${FC[@]}" agent stop >/dev/null 2>&1
         fi
     else
         bad "could not download rust client from $U/dl/$PLAT/fcvm"

@@ -335,8 +335,11 @@ server use `--cacert` / `FCVM_CACERT`.
 fcvm create [--name N] [--vcpus N] [--mem MiB] [--disk GiB] [--ttl SECONDS] [--no-wait]
 fcvm ls
 fcvm status <vm> [--wait SECONDS]
-fcvm creds <vm>                     # fetch and cache credentials
+fcvm creds [<vm>]                   # save credentials (all running VMs if none given)
 fcvm ssh <vm> [ssh options] [-- command]
+fcvm scp <scp arguments>            # VM ids/names as hosts: fcvm scp -r src web:
+fcvm rsync <rsync arguments>        # fcvm rsync -av --delete src/ web:src/
+fcvm agent [start [--lifetime 8h] | status | env | stop]
 fcvm ssh-config [<vm>]
 fcvm console <vm>
 fcvm start|stop <vm>
@@ -351,11 +354,32 @@ fcvm transfer <vm> <client|admin>                                       # admin 
 fcvm images | config
 ```
 
-`<vm>` is an ID or a unique name. Every command accepts `--json`. Credentials are cached in
-`~/.local/share/fcvm/vms/<id>/`, so `fcvm ssh` works from any directory. SSH connections are
-multiplexed per VM (`ControlMaster`, kept for 10 minutes). The file `~/.local/share/fcvm/ssh_config`
-is kept up to date; adding `Include ~/.local/share/fcvm/ssh_config` to `~/.ssh/config` makes plain
-`ssh`, `scp` and `rsync` work with VM IDs and names.
+`<vm>` is an ID or a unique name. Every command accepts `--json`.
+
+**SSH, scp and rsync.** fcvm keeps its SSH state apart from `~/.ssh`, in
+`~/.local/share/fcvm/ssh/` (0700): each VM's key pair and host key in `<vm-id>/`, a generated
+`config` with a `Host` entry per VM (its id, and its name if unique and without dots), and the
+socket of fcvm's own ssh-agent, which holds only VM keys. `fcvm ssh`, `fcvm scp` and `fcvm rsync`
+fetch missing credentials, start that agent if needed, and run the real `ssh`, `scp` or `rsync`
+with `-F ~/.local/share/fcvm/ssh/config` (rsync: `-e "ssh -F …"`). All other arguments are passed
+through unchanged; in `scp`/`rsync` arguments, `VM:path` and `user@VM:path` refer to VMs by name or
+id. Because of `-F`, neither `~/.ssh/config`, `~/.ssh/known_hosts`, the system ssh config nor your own
+agent or keys are involved, and host keys are checked strictly against the ones the server reported.
+SSH connections are multiplexed per VM (`ControlMaster`, kept for 10 minutes).
+
+```sh
+fcvm ssh web                              # interactive shell
+fcvm ssh web -L 8080:localhost:80         # ssh options before the command
+fcvm scp -r ./project web:                # copy a working copy, no repository access needed
+fcvm rsync -a --exclude target/ ./project/ web:project/
+fcvm rsync -a web:project/out/ ./out/     # and back
+```
+
+rsync must be installed in the VM (`fcvm ssh web sudo apt-get install -y rsync`); scp needs nothing
+extra. For other tools, `eval "$(fcvm agent env)"` points `SSH_AUTH_SOCK` at fcvm's agent in the
+current shell, and `Include "~/.local/share/fcvm/ssh/config"` in `~/.ssh/config` makes plain
+`ssh <vm>` work. Credentials cached by older versions in `~/.local/share/fcvm/vms/` are moved
+automatically.
 
 `fcvm-tui` keys: arrows or `j`/`k` select, `c` create, `s` start/stop, `d` delete, `a` LAN access
 (list, add and revoke grants), `l` console,
@@ -507,7 +531,8 @@ each command through a separate `ssh host command`.
 - **SSH to VMs** is key-only, so there is no login throttling. A kernel-level ceiling drops new
   connections above `NET_SSH_NEWCONN_PER_MIN` (default 1200 per minute, per source IP and VM). Guest
   sshd allows `MaxStartups 100:30:300` and `MaxSessions 64`. Reusing connections
-  (`-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cm-%C`, as `fcvm ssh` does)
+  (`-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cm-%C`, as `fcvm ssh`,
+  `fcvm scp` and `fcvm rsync` do)
   avoids most new connections altogether.
 - **API, failed authentication**: after `AUTH_FAIL_LIMIT` (10) failures within `AUTH_FAIL_WINDOW`
   (300 s), further requests with an invalid token from that IP get `429`. Requests with a valid
