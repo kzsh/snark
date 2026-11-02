@@ -3,8 +3,9 @@
 
 use clap::{Args, Parser, Subcommand};
 use fcvm_core::{
-    cache, config, human_duration, parse_duration, Api, Config, CreateOutcome, CreateRequest,
-    EgressGrant, EgressInfo, Error, GrantRequest, Overrides, Result, Vm,
+    cache, client_name_from_host, config, human_duration, parse_duration, Api, Config,
+    CreateOutcome, CreateRequest, EgressGrant, EgressInfo, Error, GrantRequest, Overrides, Result,
+    Vm,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -116,14 +117,58 @@ enum Cmd {
     Grants { vm: String },
     /// List available images
     Images,
-    /// Save the API token (read from stdin) and optionally the server URL
+    /// Log in. With the admin token, registers this computer as a client (named after the host)
+    /// and stores only the client's own token; with a client token, stores it
     Login {
         /// Token value (default: read from stdin / prompt)
         #[arg(long)]
         with_token: Option<String>,
+        /// Client name to register as (default: this computer's hostname)
+        #[arg(long)]
+        name: Option<String>,
+        /// If the client name exists, issue it a new token (the old one stops working)
+        #[arg(long)]
+        replace: bool,
+        /// Take over all VMs currently owned by the admin (asks on a terminal otherwise)
+        #[arg(long)]
+        adopt: bool,
+        /// Store the admin token itself instead of registering a client
+        #[arg(long)]
+        admin: bool,
     },
+    /// Show which identity (admin or client) the configured token belongs to
+    Whoami,
+    /// Manage client computers (admin token; prompts for it if this computer is a client)
+    Clients {
+        #[command(subcommand)]
+        cmd: Option<ClientsCmd>,
+    },
+    /// Give a VM to another client, or to `admin` (admin token)
+    Transfer { vm: String, client: String },
     /// Show the resolved configuration
     Config,
+}
+
+#[derive(Subcommand)]
+enum ClientsCmd {
+    /// List clients and how many VMs each owns
+    #[command(alias = "ls")]
+    List,
+    /// Register a client and print its token (shown only once)
+    Add {
+        name: String,
+        /// Issue a new token to an existing client
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Remove a client; its token stops working
+    #[command(alias = "rm")]
+    Remove {
+        name: String,
+        /// Also delete the client's VMs (otherwise removal fails while it owns any)
+        #[arg(long)]
+        delete_vms: bool,
+    },
 }
 
 #[derive(Args)]
@@ -181,19 +226,69 @@ fn api(g: &Global) -> Result<Api> {
     Api::new(Config::resolve(overrides(g))?)
 }
 
+/// An API handle with the admin token: the configured token if it is the admin token, else
+/// FCVM_ADMIN_TOKEN, else a prompt on the terminal.
+fn admin_api(g: &Global) -> Result<Api> {
+    let api = api(g)?;
+    if !api.is_client_token() {
+        return Ok(api);
+    }
+    let token = match std::env::var("FCVM_ADMIN_TOKEN") {
+        Ok(t) if !t.trim().is_empty() => t,
+        _ if io::stdin().is_terminal() => read_secret("admin token: ")?,
+        _ => {
+            return Err(Error::msg(
+                "this needs the admin token: set FCVM_ADMIN_TOKEN (this computer is logged in as a client)",
+            ))
+        }
+    };
+    let admin = api.with_token(&token)?;
+    if !admin.whoami()?.is_admin() {
+        return Err(Error::msg("that is not the admin token"));
+    }
+    Ok(admin)
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            Command::new("hostname")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        })
+        .unwrap_or_default()
+}
+
+fn confirm(question: &str) -> bool {
+    if !io::stdin().is_terminal() {
+        return false;
+    }
+    eprint!("{question} [y/N] ");
+    io::stderr().flush().ok();
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line).is_ok() && line.trim().eq_ignore_ascii_case("y")
+}
+
 fn print_json(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+}
+
+fn vm_ttl(v: &Vm) -> String {
+    match v.expires_in_secs() {
+        Some(s) if s > 0 => format!("ttl {}", human_duration(s as u64)),
+        Some(_) => "expiring".into(),
+        None => String::new(),
+    }
 }
 
 fn vm_line(v: &Vm) -> String {
     let ssh = v.ssh_endpoint().unwrap_or_else(|| "-".into());
     let size = format!("{}cpu/{}M/{}G", v.vcpus, v.mem_mib, v.disk_gib);
     let age = v.age_secs().map(human_duration).unwrap_or_default();
-    let ttl = match v.expires_in_secs() {
-        Some(s) if s > 0 => format!("ttl {}", human_duration(s as u64)),
-        Some(_) => "expiring".into(),
-        None => String::new(),
-    };
+    let ttl = vm_ttl(v);
     format!(
         "{:<14} {:<13} {:<16} {:<24} {:<16} {:>5}  {}",
         v.id,
@@ -282,18 +377,32 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Cmd::List => {
-            let vms = api(g)?.list()?;
+            let api = api(g)?;
+            let vms = api.list()?;
+            let owners = !api.is_client_token(); // admin sees every client's VMs
             if g.json {
                 print_json(&json!({"vms": vms}));
             } else if vms.is_empty() {
                 println!("no VMs");
             } else {
                 println!(
-                    "{:<14} {:<13} {:<16} {:<24} {:<16} {:>5}",
-                    "ID", "STATUS", "NAME", "SSH", "SIZE", "AGE"
+                    "{:<14} {:<13} {:<16} {:<24} {:<16} {:>5}  {}",
+                    "ID",
+                    "STATUS",
+                    "NAME",
+                    "SSH",
+                    "SIZE",
+                    "AGE",
+                    if owners { "OWNER      TTL" } else { "TTL" }
                 );
                 for v in &vms {
-                    println!("{}", vm_line(v));
+                    let line = vm_line(v);
+                    if owners {
+                        let (head, ttl) = line.split_at(line.len() - vm_ttl(v).len());
+                        println!("{head}{:<10} {ttl}", v.owner_name.as_deref().unwrap_or("-"));
+                    } else {
+                        println!("{line}");
+                    }
                 }
             }
         }
@@ -526,10 +635,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
             }
         }
-        Cmd::Login { with_token } => {
+        Cmd::Login {
+            with_token,
+            name,
+            replace,
+            adopt,
+            admin,
+        } => {
             let token = match with_token {
                 Some(t) => t,
-                None => read_token()?,
+                None => read_secret("API token: ")?,
             };
             if token.trim().len() < 32 {
                 return Err(Error::msg(
@@ -540,13 +655,163 @@ fn run(cli: Cli) -> Result<ExitCode> {
             o.token = Some(token.trim().to_string());
             let cfg = Config::resolve(o)?;
             let api = Api::new(cfg.clone())?;
-            api.images()?; // verifies URL, TLS and token
-            config::save_login(g.url.as_deref(), &cfg.token)?;
+            let who = api.whoami()?; // verifies URL, TLS and token
+            let saved = if who.is_admin() && !admin {
+                let name = name.unwrap_or_else(|| client_name_from_host(&hostname()));
+                let nc = match api.add_client(&name, replace) {
+                    Err(e) if e.status == Some(409) => {
+                        if !confirm(&format!(
+                            "client '{name}' is already registered. Issue it a new token? \
+                             (the old one stops working; its VMs stay with it)"
+                        )) {
+                            return Err(Error::msg(format!(
+                                "client '{name}' exists: use --name OTHER, or --replace to take it over"
+                            )));
+                        }
+                        api.add_client(&name, true)?
+                    }
+                    r => r?,
+                };
+                let admin_owned: Vec<Vm> = api
+                    .list()?
+                    .into_iter()
+                    .filter(|v| v.owner.is_none() && v.status != "deleting")
+                    .collect();
+                if !admin_owned.is_empty() {
+                    let ids: Vec<&str> = admin_owned.iter().map(|v| v.id.as_str()).collect();
+                    if adopt
+                        || confirm(&format!(
+                            "{} VM(s) are owned by the admin token and will not be visible to '{name}': {}. Take them over?",
+                            ids.len(),
+                            ids.join(" ")
+                        ))
+                    {
+                        for v in &admin_owned {
+                            api.transfer(&v.id, Some(&nc.client.id))?;
+                        }
+                        println!("took over {}", ids.join(" "));
+                    } else {
+                        println!(
+                            "note: admin-owned VMs not visible to this client: {} (fcvm transfer <vm> {name})",
+                            ids.join(" ")
+                        );
+                    }
+                }
+                println!(
+                    "registered this computer as client '{}' ({}); the admin token was not stored",
+                    nc.client.name, nc.client.id
+                );
+                nc.token
+            } else {
+                cfg.token.clone()
+            };
+            config::save_login(g.url.as_deref(), &saved)?;
             println!(
-                "logged in to {} (token saved to {})",
+                "logged in to {} as {} (token saved to {})",
                 cfg.url,
+                api.with_token(&saved)?.whoami()?.label(),
                 config::config_dir().join("token").display()
             );
+        }
+        Cmd::Whoami => {
+            let api = api(g)?;
+            let w = api.whoami()?;
+            if g.json {
+                print_json(&json!({"whoami": w, "url": api.config.url}));
+            } else {
+                match &w.client {
+                    Some(c) => println!("client {} ({}) on {}", c.name, c.id, api.config.url),
+                    None => println!("admin on {}", api.config.url),
+                }
+            }
+        }
+        Cmd::Clients { cmd } => {
+            let api = admin_api(g)?;
+            match cmd.unwrap_or(ClientsCmd::List) {
+                ClientsCmd::List => {
+                    let l = api.clients()?;
+                    if g.json {
+                        print_json(&json!(l));
+                    } else {
+                        println!(
+                            "{:<12} {:<24} {:>4}  {:<10} LAST IP",
+                            "ID", "NAME", "VMS", "LAST USED"
+                        );
+                        for c in &l.clients {
+                            let used = c
+                                .last_used_at
+                                .map(|t| {
+                                    format!(
+                                        "{} ago",
+                                        human_duration(fcvm_core::now().saturating_sub(t as u64))
+                                    )
+                                })
+                                .unwrap_or("never".into());
+                            println!(
+                                "{:<12} {:<24} {:>4}  {:<10} {}",
+                                c.id,
+                                c.name,
+                                c.vms.unwrap_or(0),
+                                used,
+                                c.last_ip.as_deref().unwrap_or("-")
+                            );
+                        }
+                        println!("{:<12} {:<24} {:>4}", "-", "(admin)", l.admin_vms);
+                    }
+                }
+                ClientsCmd::Add { name, replace } => {
+                    let nc = api.add_client(&name, replace)?;
+                    if g.json {
+                        print_json(&json!(nc));
+                    } else {
+                        println!(
+                            "client '{}' ({}) {}",
+                            nc.client.name,
+                            nc.client.id,
+                            if nc.replaced {
+                                "has a new token; the old one no longer works"
+                            } else {
+                                "registered"
+                            }
+                        );
+                        println!("token (shown once): {}", nc.token);
+                        println!("on that computer:   fcvm login --with-token <token>   (or paste it at the prompt)");
+                    }
+                }
+                ClientsCmd::Remove { name, delete_vms } => {
+                    let deleted = api.remove_client(&name, delete_vms)?;
+                    for id in &deleted {
+                        let _ = cache::remove(id);
+                    }
+                    if g.json {
+                        print_json(&json!({"removed": name, "deleted_vms": deleted}));
+                    } else {
+                        println!("client '{name}' removed");
+                        if !deleted.is_empty() {
+                            println!("deleting its VMs: {}", deleted.join(" "));
+                        }
+                    }
+                }
+            }
+        }
+        Cmd::Transfer { vm, client } => {
+            let api = admin_api(g)?;
+            let id = api.resolve(&vm)?;
+            let target = if client == "admin" {
+                None
+            } else {
+                Some(client.as_str())
+            };
+            let v = api.transfer(&id, target)?;
+            if g.json {
+                print_json(&json!({"vm": v}));
+            } else {
+                println!(
+                    "{} now owned by {}",
+                    v.id,
+                    v.owner_name.as_deref().unwrap_or("-")
+                );
+            }
         }
         Cmd::Config => {
             let o = overrides(g);
@@ -643,10 +908,10 @@ fn prompt_targets(api: &Api, id: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn read_token() -> Result<String> {
+fn read_secret(prompt: &str) -> Result<String> {
     let stdin = io::stdin();
     if stdin.is_terminal() {
-        eprint!("API token: ");
+        eprint!("{prompt}");
         io::stderr().flush().ok();
         // hide input if possible
         let _ = Command::new("stty")
