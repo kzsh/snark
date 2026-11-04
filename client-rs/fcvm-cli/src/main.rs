@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! fcvm: command-line client for the fcvmd Firecracker microVM API.
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
+use clap_complete::CompleteEnv;
 use fcvm_core::{
     cache, client_name_from_host, config, human_duration, parse_duration, Api, Config,
     CreateOutcome, CreateRequest, EgressGrant, EgressInfo, Error, GrantRequest, Overrides, Result,
@@ -54,6 +56,7 @@ enum Cmd {
     List,
     /// Show one VM; --wait long-polls while it is provisioning/starting/stopping
     Status {
+        #[arg(add = vm_candidates())]
         vm: String,
         #[arg(long, default_value_t = 0)]
         wait: u64,
@@ -61,6 +64,7 @@ enum Cmd {
     /// Fetch credentials (waits until running) and cache them locally
     /// Fetch credentials and save them to ~/.local/share/fcvm/ssh (all running VMs if none given)
     Creds {
+        #[arg(add = vm_candidates())]
         vm: Option<String>,
         #[arg(long, default_value_t = 300)]
         wait: u64,
@@ -70,6 +74,7 @@ enum Cmd {
     },
     /// SSH into a VM (multiplexed). `fcvm ssh vm uname -a` | `fcvm ssh vm -L 8080:localhost:80` | `fcvm ssh vm -o X -- cmd`
     Ssh {
+        #[arg(add = vm_candidates())]
         vm: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -90,27 +95,39 @@ enum Cmd {
         cmd: Option<AgentCmd>,
     },
     /// Print ssh_config for cached VMs (or one VM); the same is kept in ~/.local/share/fcvm/ssh_config
-    SshConfig { vm: Option<String> },
+    SshConfig {
+        #[arg(add = vm_candidates())]
+        vm: Option<String>,
+    },
     /// Show provisioning log + serial console
-    Console { vm: String },
+    Console {
+        #[arg(add = vm_candidates())]
+        vm: String,
+    },
     /// Start a stopped VM
     Start {
+        #[arg(add = vm_candidates())]
         vm: String,
         #[arg(long, default_value_t = 120)]
         wait: u64,
     },
     /// Stop a running VM (keeps disk, credentials and port)
     Stop {
+        #[arg(add = vm_candidates())]
         vm: String,
         #[arg(long, default_value_t = 60)]
         wait: u64,
     },
     /// Delete a VM and its local cached credentials
     #[command(alias = "rm")]
-    Delete { vms: Vec<String> },
+    Delete {
+        #[arg(add = vm_candidates())]
+        vms: Vec<String>,
+    },
     /// Allow a VM to connect to LAN addresses: `fcvm allow vm 10.0.0.5:445 10.0.0.9:5353/udp`.
     /// Without targets (on a terminal), prompts for them
     Allow {
+        #[arg(add = vm_candidates())]
         vm: String,
         /// IP:PORT, IP:LOW-HIGH, optionally /tcp (default) or /udp
         targets: Vec<String>,
@@ -123,6 +140,7 @@ enum Cmd {
     },
     /// Revoke LAN grants by id or target (`g-1a2b3c4d`, `10.0.0.5:445`), or all with --all
     Revoke {
+        #[arg(add = vm_candidates())]
         vm: String,
         grants: Vec<String>,
         #[arg(long)]
@@ -130,7 +148,10 @@ enum Cmd {
     },
     /// Show a VM's network access: LAN grants, policy and grantable networks
     #[command(alias = "rules")]
-    Grants { vm: String },
+    Grants {
+        #[arg(add = vm_candidates())]
+        vm: String,
+    },
     /// List available images
     Images,
     /// Log in. With the admin token, registers this computer as a client (named after the host)
@@ -160,7 +181,11 @@ enum Cmd {
         cmd: Option<ClientsCmd>,
     },
     /// Give a VM to another client, or to `admin` (admin token)
-    Transfer { vm: String, client: String },
+    Transfer {
+        #[arg(add = vm_candidates())]
+        vm: String,
+        client: String,
+    },
     /// Show the resolved configuration
     Config,
 }
@@ -243,6 +268,8 @@ struct CreateArgs {
 }
 
 fn main() -> ExitCode {
+    // answers shell completion requests (COMPLETE=bash fcvm ...) and exits; no-op otherwise
+    CompleteEnv::with_factory(Cli::command).complete();
     let cli = Cli::parse();
     match run(cli) {
         Ok(code) => code,
@@ -257,6 +284,40 @@ fn main() -> ExitCode {
             })
         }
     }
+}
+
+/// Ids and names of the server's VMs, or of the cached ones if the server is unreachable. Flags
+/// such as --url are not parsed yet at completion time, so this uses env and config files only.
+fn vm_candidates() -> ArgValueCandidates {
+    ArgValueCandidates::new(|| {
+        let pairs: Vec<(String, String, String)> = match Config::resolve(Overrides::default())
+            .and_then(Api::new)
+            .and_then(|a| a.with_timeout(std::time::Duration::from_secs(2)))
+            .and_then(|a| a.list())
+        {
+            Ok(vms) => vms
+                .into_iter()
+                .map(|v| (v.name().to_string(), v.status.clone(), v.id))
+                .collect(),
+            Err(_) => cache::all()
+                .into_iter()
+                .map(|c| (c.name, "cached".to_string(), c.vm_id))
+                .collect(),
+        };
+        let mut out = vec![];
+        for (name, status, id) in pairs {
+            out.push(
+                CompletionCandidate::new(&id)
+                    .help(Some(format!("{name} {status}").trim().to_string().into())),
+            );
+            if !name.is_empty() {
+                out.push(
+                    CompletionCandidate::new(&name).help(Some(format!("{id} {status}").into())),
+                );
+            }
+        }
+        out
+    })
 }
 
 fn overrides(g: &Global) -> Overrides {
@@ -384,6 +445,9 @@ fn cached_or_fetch(g: &Global, vm: &str, wait: u64) -> Result<cache::Cached> {
     }
     let api = api(g)?;
     let id = api.resolve(vm)?;
+    if let Some(c) = cache::load(&id) {
+        return Ok(c);
+    }
     let creds = api.credentials(&id, wait)?;
     let name = api
         .get(&id, 0)
@@ -406,7 +470,9 @@ fn rewrite_remote_args(g: &Global, args: &[String]) -> Result<(Vec<String>, Vec<
         let c = match cache::find(host) {
             Some(c) => Some(c),
             None => match cached_or_fetch(g, host, 60) {
-                Ok(c) => Some(c),
+                // only an exact id/name: a prefix match would hijack real hosts like `web:`
+                Ok(c) if c.vm_id == host || c.name == host => Some(c),
+                Ok(_) => None,
                 // a VM id that cannot be fetched is an error; anything else may be a real host
                 Err(err) if fcvm_core::is_vm_id(host) => return Err(err),
                 Err(_) => None,

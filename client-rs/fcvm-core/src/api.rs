@@ -10,15 +10,28 @@ use std::io::BufReader;
 use std::sync::Arc;
 use std::time::Duration;
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Blocking client for the fcvmd API. Cheap to clone (shares the connection pool).
 #[derive(Clone)]
 pub struct Api {
     pub config: Config,
     agent: ureq::Agent,
+    /// Overall per-request deadline, replacing the wait-based default.
+    timeout: Option<Duration>,
 }
 
 impl Api {
     pub fn new(config: Config) -> Result<Api> {
+        Api::build(config, None)
+    }
+
+    /// Cap every request, connect included, at `timeout`.
+    pub fn with_timeout(self, timeout: Duration) -> Result<Api> {
+        Api::build(self.config, Some(timeout))
+    }
+
+    fn build(config: Config, timeout: Option<Duration>) -> Result<Api> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
@@ -46,10 +59,16 @@ impl Api {
         };
         let agent = ureq::AgentBuilder::new()
             .tls_config(Arc::new(tls))
-            .timeout_connect(Duration::from_secs(10))
+            // ureq lets the agent's connect timeout replace the request deadline while
+            // connecting, so it must not exceed `timeout`
+            .timeout_connect(timeout.map_or(CONNECT_TIMEOUT, |t| t.min(CONNECT_TIMEOUT)))
             .user_agent(concat!("fcvm/", env!("CARGO_PKG_VERSION")))
             .build();
-        Ok(Api { config, agent })
+        Ok(Api {
+            config,
+            agent,
+            timeout,
+        })
     }
 
     /// Returns (status, body). Non-2xx responses become `Err` with the server's error message.
@@ -65,7 +84,7 @@ impl Api {
             .agent
             .request(method, &url)
             .set("Authorization", &format!("Bearer {}", self.config.token))
-            .timeout(Duration::from_secs(wait + 30));
+            .timeout(self.timeout.unwrap_or(Duration::from_secs(wait + 30)));
         let res = match body {
             Some(b) => req.send_json(b.clone()),
             None => req.call(),
@@ -281,23 +300,13 @@ impl Api {
         Api::new(c)
     }
 
-    /// Accept a VM id or a VM name (must be unique).
+    /// Accept a VM id, a unique VM name, or a unique id/name prefix.
     pub fn resolve(&self, ident: &str) -> Result<String> {
         if is_vm_id(ident) {
             return Ok(ident.to_string());
         }
-        let hits: Vec<Vm> = self
-            .list()?
-            .into_iter()
-            .filter(|v| v.name() == ident)
-            .collect();
-        match hits.len() {
-            1 => Ok(hits[0].id.clone()),
-            0 => Err(Error::msg(format!("no VM with id or name '{ident}'"))),
-            n => Err(Error::msg(format!(
-                "name '{ident}' matches {n} VMs; use the id"
-            ))),
-        }
+        let vms = self.list()?;
+        crate::match_vm(ident, vms.iter().map(|v| (v.id.as_str(), v.name())))
     }
 }
 

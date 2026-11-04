@@ -14,3 +14,4 @@ path = "src/main.rs"
 fcvm-core.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+clap_complete = { version = "=4.6.11", features = ["unstable-dynamic"] }
