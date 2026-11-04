@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! fcvm: command-line client for the fcvmd Firecracker microVM API.
+//! snark: command-line client for the fcvmd Firecracker microVM API.
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
@@ -17,7 +17,7 @@ use std::process::{Command, ExitCode};
 
 #[derive(Parser)]
 #[command(
-    name = "fcvm",
+    name = "snark",
     version,
     about = "Create and use Firecracker Debian microVMs via an fcvmd server"
 )]
@@ -72,24 +72,24 @@ enum Cmd {
         #[arg(long)]
         show_key: bool,
     },
-    /// SSH into a VM (multiplexed). `fcvm ssh vm uname -a` | `fcvm ssh vm -L 8080:localhost:80` | `fcvm ssh vm -o X -- cmd`
+    /// SSH into a VM (multiplexed). `snark ssh vm uname -a` | `snark ssh vm -L 8080:localhost:80` | `snark ssh vm -o X -- cmd`
     Ssh {
         #[arg(add = vm_candidates())]
         vm: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// scp with fcvm's ssh config and agent; VM names/ids work as hosts: `fcvm scp -r src web:` (all args passed through)
+    /// scp with snark's ssh config and agent; VM names/ids work as hosts: `snark scp -r src web:` (all args passed through)
     Scp {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<String>,
     },
-    /// rsync over fcvm's ssh config and agent: `fcvm rsync -av src/ web:src/` (needs rsync in the VM)
+    /// rsync over snark's ssh config and agent: `snark rsync -av src/ web:src/` (needs rsync in the VM)
     Rsync {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<String>,
     },
-    /// fcvm's own ssh-agent holding the saved VM keys (start|status|env|stop; default start)
+    /// snark's own ssh-agent holding the saved VM keys (start|status|env|stop; default start)
     Agent {
         #[command(subcommand)]
         cmd: Option<AgentCmd>,
@@ -124,7 +124,7 @@ enum Cmd {
         #[arg(add = vm_candidates())]
         vms: Vec<String>,
     },
-    /// Allow a VM to connect to LAN addresses: `fcvm allow vm 10.0.0.5:445 10.0.0.9:5353/udp`.
+    /// Allow a VM to connect to LAN addresses: `snark allow vm 10.0.0.5:445 10.0.0.9:5353/udp`.
     /// Without targets (on a terminal), prompts for them
     Allow {
         #[arg(add = vm_candidates())]
@@ -214,7 +214,7 @@ enum AgentCmd {
     },
     /// Remove the systemd user service
     Uninstall,
-    /// Print shell commands that point SSH_AUTH_SOCK at the agent: eval "$(fcvm agent env)"
+    /// Print shell commands that point SSH_AUTH_SOCK at the agent: eval "$(snark agent env)"
     Env,
     /// Stop the agent
     Stop,
@@ -259,7 +259,7 @@ struct CreateArgs {
     /// Auto-delete after this many seconds
     #[arg(long)]
     ttl: Option<u64>,
-    /// Return immediately (async job); follow with `fcvm status <id> --wait 120` / `fcvm creds <id>`
+    /// Return immediately (async job); follow with `snark status <id> --wait 120` / `snark creds <id>`
     #[arg(long)]
     no_wait: bool,
     /// Max seconds to wait for the VM to become ready
@@ -268,13 +268,13 @@ struct CreateArgs {
 }
 
 fn main() -> ExitCode {
-    // answers shell completion requests (COMPLETE=bash fcvm ...) and exits; no-op otherwise
+    // answers shell completion requests (COMPLETE=bash snark ...) and exits; no-op otherwise
     CompleteEnv::with_factory(Cli::command).complete();
     let cli = Cli::parse();
     match run(cli) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("fcvm: {e}");
+            eprintln!("snark: {e}");
             ExitCode::from(match e.status {
                 Some(404) => 4,
                 Some(409) => 5,
@@ -426,9 +426,9 @@ fn cached_json(c: &cache::Cached, creds: Option<&fcvm_core::Credentials>, show_k
 }
 
 fn print_ready(c: &cache::Cached) {
-    println!("ssh:       fcvm ssh {}", c.vm_id);
+    println!("ssh:       snark ssh {}", c.vm_id);
     println!(
-        "copy:      fcvm scp FILE {}:   |   fcvm rsync -a DIR/ {}:DIR/",
+        "copy:      snark scp FILE {}:   |   snark rsync -a DIR/ {}:DIR/",
         c.vm_id, c.vm_id
     );
     println!(
@@ -533,7 +533,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     } else {
                         println!("{} {}", vm.id, vm.status);
                         println!(
-                            "follow: fcvm status {} --wait 120   then: fcvm creds {}",
+                            "follow: snark status {} --wait 120   then: snark creds {}",
                             vm.id, vm.id
                         );
                     }
@@ -663,7 +663,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .map_err(|e| Error::msg(format!("cannot run rsync: {e}")))?;
             if matches!(st.code(), Some(12) | Some(127)) && !vms.is_empty() {
                 eprintln!(
-                    "fcvm: if rsync is missing in the VM: fcvm ssh {} sudo apt-get install -y rsync",
+                    "snark: if rsync is missing in the VM: snark ssh {} sudo apt-get install -y rsync",
                     vms[0].vm_id
                 );
             }
@@ -688,19 +688,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     );
                 } else {
                     println!(
-                        "fcvm agent {} at {}; {added} key(s) added, {} saved VM(s)",
+                        "snark agent {} at {}; {added} key(s) added, {} saved VM(s)",
                         if started { "started" } else { "running" },
                         cache::agent_socket().display(),
                         cache::all().len()
                     );
-                    println!("fcvm ssh/scp/rsync use it automatically; for other tools: eval \"$(fcvm agent env)\"");
+                    println!("snark ssh/scp/rsync use it automatically; for other tools: eval \"$(snark agent env)\"");
                 }
             }
             AgentCmd::Load { wait } => {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
                 while !cache::agent_alive() {
                     if std::time::Instant::now() >= deadline {
-                        return Err(Error::msg("fcvm agent is not running (fcvm agent start)"));
+                        return Err(Error::msg("snark agent is not running (snark agent start)"));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
@@ -750,7 +750,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     let how = if cache::agent_unit_active() {
                         "systemd user service"
                     } else {
-                        "started by fcvm"
+                        "started by snark"
                     };
                     println!(
                         "running ({how}) at {}; keys for: {}",
@@ -762,7 +762,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         }
                     );
                 } else {
-                    println!("not running (fcvm agent start)");
+                    println!("not running (snark agent start)");
                     return Ok(ExitCode::from(1));
                 }
             }
@@ -780,9 +780,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!(
                     "{}",
                     if stopped {
-                        "fcvm agent stopped"
+                        "snark agent stopped"
                     } else {
-                        "fcvm agent was not running"
+                        "snark agent was not running"
                     }
                 );
             }
@@ -791,7 +791,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let c = cached_or_fetch(g, &vm, 300)?;
             cache::agent_ensure(std::slice::from_ref(&c));
             // clap swallows a `--` placed directly after the VM; recover it from the raw argv so
-            // `fcvm ssh vm -- -cmd` still means "remote command"
+            // `snark ssh vm -- -cmd` still means "remote command"
             let raw: Vec<String> = std::env::args().collect();
             let dashdash_first = raw
                 .iter()
@@ -812,7 +812,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             match vm {
                 Some(v) => {
                     let c = cache::find(&v).ok_or_else(|| {
-                        Error::msg(format!("{v} not cached; run `fcvm creds {v}` first"))
+                        Error::msg(format!("{v} not cached; run `snark creds {v}` first"))
                     })?;
                     print!("{}", cache::ssh_config_block(&c));
                 }
@@ -850,7 +850,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Delete { vms } => {
             if vms.is_empty() {
-                return Err(Error::msg("usage: fcvm delete <vm>..."));
+                return Err(Error::msg("usage: snark delete <vm>..."));
             }
             let api = api(g)?;
             let mut out = vec![];
@@ -886,7 +886,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if targets.is_empty() {
                 if !io::stdin().is_terminal() || g.json {
                     return Err(Error::msg(
-                        "usage: fcvm allow <vm> IP:PORT[/udp]... [--ttl 1h] [--note TEXT]",
+                        "usage: snark allow <vm> IP:PORT[/udp]... [--ttl 1h] [--note TEXT]",
                     ));
                 }
                 for t in prompt_targets(&api, &id)? {
@@ -920,7 +920,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 if grants.is_empty() {
                     return Err(Error::msg(
-                        "usage: fcvm revoke <vm> <grant-id|IP:PORT[/udp]>... | --all",
+                        "usage: snark revoke <vm> <grant-id|IP:PORT[/udp]>... | --all",
                     ));
                 }
                 let current = api.egress(&id)?;
@@ -935,7 +935,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     });
                     let hit = hit.ok_or_else(|| {
                         Error::msg(format!(
-                            "{id} has no grant matching '{spec}' (see `fcvm grants {vm}`)"
+                            "{id} has no grant matching '{spec}' (see `snark grants {vm}`)"
                         ))
                     })?;
                     info = api.revoke(&id, Some(&hit.id))?;
@@ -1028,7 +1028,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         println!("took over {}", ids.join(" "));
                     } else {
                         println!(
-                            "note: admin-owned VMs not visible to this client: {} (fcvm transfer <vm> {name})",
+                            "note: admin-owned VMs not visible to this client: {} (snark transfer <vm> {name})",
                             ids.join(" ")
                         );
                     }
@@ -1111,7 +1111,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                             }
                         );
                         println!("token (shown once): {}", nc.token);
-                        println!("on that computer:   fcvm login --with-token <token>   (or paste it at the prompt)");
+                        println!("on that computer:   snark login --with-token <token>   (or paste it at the prompt)");
                     }
                 }
                 ClientsCmd::Remove { name, delete_vms } => {
@@ -1223,7 +1223,7 @@ fn print_egress(info: &EgressInfo) {
     }
 }
 
-/// Interactive `fcvm allow <vm>`: show current access, then read targets until an empty line.
+/// Interactive `snark allow <vm>`: show current access, then read targets until an empty line.
 fn prompt_targets(api: &Api, id: &str) -> Result<Vec<String>> {
     print_egress(&api.egress(id)?);
     eprintln!("\nenter targets as IP:PORT, IP:LOW-HIGH, optionally /udp; empty line to finish");

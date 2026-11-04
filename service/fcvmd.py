@@ -8,8 +8,8 @@ job/state machine, slot (IP/port) allocation, long-polling, TTL reaping and pers
 API (all /v1 routes need `Authorization: Bearer <token>`):
   GET    /healthz
   GET    /install.sh                      public: client installer (curl -fsSL URL/install.sh | sh)
-  GET    /dl, /dl/<platform>/<bin>[.sha256]  public: prebuilt fcvm / fcvm-tui (server URL baked in)
-  GET    /fcvm[.sha256], /fcvm.sh[.sha256]   public: linux-x86_64 cli binary / legacy bash client
+  GET    /dl, /dl/<platform>/<bin>[.sha256]  public: prebuilt snark / fcvm-tui (server URL baked in)
+  GET    /snark[.sha256], /snark.sh[.sha256] public: linux-x86_64 cli binary / legacy bash client
   GET    /v1/images
   GET    /v1/vms
   POST   /v1/vms[?wait=SECONDS]          {"image","vcpus","mem_mib","disk_gib","ttl_seconds","name"}
@@ -901,7 +901,7 @@ class Manager:
 
     # ---------- client distribution (public, no secrets) ----------
     PLATFORMS = ("linux-x86_64", "linux-aarch64", "darwin-arm64", "darwin-x86_64")
-    CLIENT_BINS = ("fcvm", "fcvm-tui")
+    CLIENT_BINS = ("snark", "fcvm-tui")
     URL_MARK = b"FCVM_URL_SLOT_7f3a9c:"
     URL_SLOT_LEN = 256
     _dist_cache = {}
@@ -913,7 +913,7 @@ class Manager:
         return f"https://{host}:{self.cfg.port}"
 
     def client_text(self, name):
-        """install.sh / fcvm.sh with this server's URL substituted."""
+        """install.sh / snark.sh with this server's URL substituted."""
         with open(os.path.join(self.cfg.home, "client", name), "rb") as f:
             return f.read().replace(b"__FCVM_DEFAULT_URL__", self.server_url().encode())
 
@@ -1036,12 +1036,12 @@ def make_handler(mgr, expected_auth, limiter):
             sha = lambda b: hashlib.sha256(b).hexdigest()
             if parts == ["install.sh"]:
                 return self.send_bytes(200, mgr.client_text("install.sh"), "text/x-shellscript; charset=utf-8")
-            if parts in (["fcvm.sh"], ["fcvm.sh.sha256"]):
-                data = mgr.client_text("fcvm.sh")
+            if parts in (["snark.sh"], ["snark.sh.sha256"]):
+                data = mgr.client_text("snark.sh")
                 if parts[0].endswith(".sha256"):
-                    return self.send_text(200, f"{sha(data)}  fcvm\n")
-                return self.send_bytes(200, data, "text/x-shellscript; charset=utf-8", "fcvm")
-            if parts in (["fcvm"], ["fcvm.sha256"]):  # shorthand: linux x86_64 cli
+                    return self.send_text(200, f"{sha(data)}  snark\n")
+                return self.send_bytes(200, data, "text/x-shellscript; charset=utf-8", "snark")
+            if parts in (["snark"], ["snark.sha256"]):  # shorthand: linux x86_64 cli
                 parts = ["dl", "linux-x86_64", parts[0]]
             if parts == ["dl"]:
                 idx = {}
@@ -1116,7 +1116,7 @@ def make_handler(mgr, expected_auth, limiter):
             try:
                 if parts == ["healthz"] and method == "GET":
                     return self.send_json(200, {"ok": True})
-                if method == "GET" and parts and (parts[0] in ("install.sh", "fcvm", "fcvm.sha256", "fcvm.sh", "fcvm.sh.sha256", "dl")):
+                if method == "GET" and parts and (parts[0] in ("install.sh", "snark", "snark.sha256", "snark.sh", "snark.sh.sha256", "dl")):
                     wait_s = limiter.take(self.client_address[0])
                     if wait_s:
                         return self.too_many(wait_s, "request rate")

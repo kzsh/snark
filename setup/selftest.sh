@@ -139,27 +139,27 @@ for v in "$id" "$id2"; do "${C[@]}" -X DELETE "$U/v1/vms/$v" >/dev/null 2>&1; do
 
 # Rust client, as served to clients (server URL baked in), against a real VM
 case "$(uname -m)" in x86_64) PLAT=linux-x86_64 ;; aarch64) PLAT=linux-aarch64 ;; *) PLAT= ;; esac
-if [ -n "$PLAT" ] && [ -x "/opt/microvm/client/dist/$PLAT/fcvm" ]; then
+if [ -n "$PLAT" ] && [ -x "/opt/microvm/client/dist/$PLAT/snark" ]; then
     RC="$W/rc"; mkdir -p "$RC/bin"
-    if curl -fsS "${TLSOPT[@]}" "$U/dl/$PLAT/fcvm" -o "$RC/bin/fcvm" && chmod +x "$RC/bin/fcvm"; then
-        FC=(env -u FCVM_URL XDG_CONFIG_HOME="$RC/cfg" XDG_DATA_HOME="$RC/data" FCVM_TOKEN="$TOKEN" "$RC/bin/fcvm")
+    if curl -fsS "${TLSOPT[@]}" "$U/dl/$PLAT/snark" -o "$RC/bin/snark" && chmod +x "$RC/bin/snark"; then
+        FC=(env -u FCVM_URL XDG_CONFIG_HOME="$RC/cfg" XDG_DATA_HOME="$RC/data" FCVM_TOKEN="$TOKEN" "$RC/bin/snark")
         [ "${TLS_MODE:-selfsigned}" = selfsigned ] && FC=(env FCVM_CACERT="$TLS_CERT" "${FC[@]}")
         burl=$("${FC[@]}" config --json 2>/dev/null | jq -r .embedded_url)
         [ "$burl" = "$(jq -nr --arg h "$EXTERNAL_HOST" --arg p "$API_PORT" '"https://\($h):\($p)"')" ] && ok "rust client: server URL baked in ($burl)" || bad "rust client embedded url: $burl"
         rid=$("${FC[@]}" --json create --name selftest-rust --vcpus 1 --mem 512 2>&1 | jq -r '.vm.id // empty')
-        [ -n "$rid" ] && CREATED+=("$rid") && ok "rust client: fcvm create -> $rid" || bad "rust client create failed"
+        [ -n "$rid" ] && CREATED+=("$rid") && ok "rust client: snark create -> $rid" || bad "rust client create failed"
         if [ -n "$rid" ]; then
             o1=$("${FC[@]}" ssh "$rid" -o BatchMode=yes -o ConnectTimeout=10 -- hostname 2>&1); o2=$("${FC[@]}" ssh selftest-rust -o BatchMode=yes -- uname -s 2>&1)
-            [ "$o1" = "$rid" ] && [ "$o2" = Linux ] && ok "rust client: fcvm ssh (strict host keys, multiplexed, by id and by name)" || bad "rust client ssh: '$o1' / '$o2'"
+            [ "$o1" = "$rid" ] && [ "$o2" = Linux ] && ok "rust client: snark ssh (strict host keys, multiplexed, by id and by name)" || bad "rust client ssh: '$o1' / '$o2'"
             echo "selftest-$rid" > "$RC/up.txt"
             if "${FC[@]}" scp -q -o BatchMode=yes "$RC/up.txt" selftest-rust:up.txt && "${FC[@]}" scp -q -o BatchMode=yes "$rid:up.txt" "$RC/down.txt" \
-                && cmp -s "$RC/up.txt" "$RC/down.txt"; then ok "rust client: fcvm scp to and from the VM (by name and id)"; else bad "rust client scp round trip"; fi
-            "${FC[@]}" agent status 2>/dev/null | grep -q "$rid" && ok "rust client: VM key loaded in fcvm's own agent" || bad "rust client: key not in fcvm agent"
-            "${FC[@]}" rm "$rid" >/dev/null 2>&1 && ok "rust client: fcvm rm" || bad "rust client rm"
+                && cmp -s "$RC/up.txt" "$RC/down.txt"; then ok "rust client: snark scp to and from the VM (by name and id)"; else bad "rust client scp round trip"; fi
+            "${FC[@]}" agent status 2>/dev/null | grep -q "$rid" && ok "rust client: VM key loaded in snark's own agent" || bad "rust client: key not in snark agent"
+            "${FC[@]}" rm "$rid" >/dev/null 2>&1 && ok "rust client: snark rm" || bad "rust client rm"
             "${FC[@]}" agent stop >/dev/null 2>&1
         fi
     else
-        bad "could not download rust client from $U/dl/$PLAT/fcvm"
+        bad "could not download rust client from $U/dl/$PLAT/snark"
     fi
 fi
 sleep 3

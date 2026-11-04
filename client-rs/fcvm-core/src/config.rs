@@ -98,7 +98,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// Resolve URL only (no token needed), e.g. for `fcvm config` / `login`.
+    /// Resolve URL only (no token needed), e.g. for `snark config` / `login`.
     pub fn resolve_url(o: &Overrides) -> Option<(String, String)> {
         if let Some(u) = o.url.clone().filter(|u| !u.is_empty()) {
             return Some((u, "--url".into()));
@@ -128,10 +128,10 @@ impl Config {
 
     pub fn resolve(o: Overrides) -> Result<Config> {
         let (url, url_source) = Self::resolve_url(&o)
-            .ok_or_else(|| Error::msg("no server URL: pass --url, set FCVM_URL, or run `fcvm login --url https://host:8443`"))?;
+            .ok_or_else(|| Error::msg("no server URL: pass --url, set FCVM_URL, or run `snark login --url https://host:8443`"))?;
         let (token, token_source) = Self::resolve_token(&o).ok_or_else(|| {
             Error::msg(format!(
-                "no API token: set FCVM_TOKEN, or run `fcvm login` (stores it in {})",
+                "no API token: set FCVM_TOKEN, or run `snark login` (stores it in {})",
                 config_dir().join("token").display()
             ))
         })?;

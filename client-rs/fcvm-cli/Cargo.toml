@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
 name = "fcvm-cli"
-description = "fcvm: command-line client for the fcvmd microVM API"
+description = "snark: command-line client for the fcvmd microVM API"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "fcvm"
+name = "snark"
 path = "src/main.rs"
 
 [dependencies]

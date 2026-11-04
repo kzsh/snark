@@ -1,4 +1,4 @@
-# microvm-host
+# snark
 
 A small single-host service that runs Debian 13 virtual machines on [Firecracker](https://firecracker-microvm.github.io/)
 and gives each one its own SSH credentials. Clients ask an authenticated HTTPS API for a VM; the
@@ -115,8 +115,8 @@ Clients only need network access to the API port and to the SSH port range.
 ## Installation
 
 ```sh
-git clone <this repository> microvm-host
-cd microvm-host
+git clone <this repository> snark
+cd snark
 sudo ./setup/install.sh
 sudo cat /etc/microvm/api-token
 ```
@@ -181,7 +181,7 @@ ECDSA P-384.
 
 **Self-signed** (`TLS_MODE=selfsigned`, the default): the installer creates a certificate for the
 host's names and addresses. Clients need `/etc/microvm/tls/cert.pem` (`curl --cacert`,
-`fcvm --cacert`, or add it to their trust store).
+`snark --cacert`, or add it to their trust store).
 
 **Let's Encrypt** (`TLS_MODE=letsencrypt`): requires a domain whose DNS is hosted on Cloudflare.
 Validation uses the DNS-01 challenge, so the host does not need to be reachable from the internet,
@@ -312,16 +312,16 @@ The `client-rs/` directory is a Cargo workspace:
 | crate | binary | description |
 |---|---|---|
 | `fcvm-core` | library | configuration lookup, HTTPS client (rustls with built-in Mozilla roots), API types, local credential cache, `ssh_config` generation |
-| `fcvm-cli` | `fcvm` | command-line client |
+| `fcvm-cli` | `snark` | command-line client |
 | `fcvm-tui` | `fcvm-tui` | terminal UI that lists VMs and their states, refreshing every 2 s (every 1 s while a VM is changing state) |
 | `fcvm-top` | `fcvm-top` | host monitor, runs on the server; see [Monitoring](#monitoring) |
 
-The server publishes prebuilt `fcvm` and `fcvm-tui` binaries (static Linux x86_64 and aarch64,
+The server publishes prebuilt `snark` and `fcvm-tui` binaries (static Linux x86_64 and aarch64,
 macOS arm64 and x86_64) without authentication, together with an installer:
 
 ```sh
 curl -fsSL https://vm.example.com:8443/install.sh | sh   # installs to ~/.local/bin, verifies checksums
-fcvm login                                              # paste a token; see below
+snark login                                             # paste a token; see below
 ```
 
 Binaries downloaded from a server have that server's URL written into them (macOS arm64 binaries
@@ -329,38 +329,38 @@ are code-signed and left unmodified; the installer writes the URL to `~/.config/
 so no further configuration is needed. The URL can be overridden with `--url` or `FCVM_URL`; for a self-signed
 server use `--cacert` / `FCVM_CACERT`.
 
-`fcvm` commands:
+`snark` commands:
 
 ```sh
-fcvm create [--name N] [--vcpus N] [--mem MiB] [--disk GiB] [--ttl SECONDS] [--no-wait]
-fcvm ls
-fcvm status <vm> [--wait SECONDS]
-fcvm creds [<vm>]                   # save credentials (all running VMs if none given)
-fcvm ssh <vm> [ssh options] [-- command]
-fcvm scp <scp arguments>            # VM ids/names as hosts: fcvm scp -r src web:
-fcvm rsync <rsync arguments>        # fcvm rsync -av --delete src/ web:src/
-fcvm agent [start [--lifetime 8h] | status | load | env | stop]
-fcvm agent install [--lifetime 8h] | uninstall      # run the agent as a systemd user service
-fcvm ssh-config [<vm>]
-fcvm console <vm>
-fcvm start|stop <vm>
-fcvm allow <vm> IP:PORT[-PORT][/udp]... [--ttl 2h] [--note TEXT]   # prompts for targets if none given
-fcvm revoke <vm> <grant-id|IP:PORT[/udp]>... | --all
-fcvm grants <vm>
-fcvm rm <vm>...
-fcvm login [--name N] [--replace] [--adopt] [--admin]
-fcvm whoami
-fcvm clients [ls | add <name> [--replace] | rm <name> [--delete-vms]]   # admin token
-fcvm transfer <vm> <client|admin>                                       # admin token
-fcvm images | config
+snark create [--name N] [--vcpus N] [--mem MiB] [--disk GiB] [--ttl SECONDS] [--no-wait]
+snark ls
+snark status <vm> [--wait SECONDS]
+snark creds [<vm>]                  # save credentials (all running VMs if none given)
+snark ssh <vm> [ssh options] [-- command]
+snark scp <scp arguments>           # VM ids/names as hosts: snark scp -r src web:
+snark rsync <rsync arguments>       # snark rsync -av --delete src/ web:src/
+snark agent [start [--lifetime 8h] | status | load | env | stop]
+snark agent install [--lifetime 8h] | uninstall     # run the agent as a systemd user service
+snark ssh-config [<vm>]
+snark console <vm>
+snark start|stop <vm>
+snark allow <vm> IP:PORT[-PORT][/udp]... [--ttl 2h] [--note TEXT]  # prompts for targets if none given
+snark revoke <vm> <grant-id|IP:PORT[/udp]>... | --all
+snark grants <vm>
+snark rm <vm>...
+snark login [--name N] [--replace] [--adopt] [--admin]
+snark whoami
+snark clients [ls | add <name> [--replace] | rm <name> [--delete-vms]]  # admin token
+snark transfer <vm> <client|admin>                                      # admin token
+snark images | config
 ```
 
 `<vm>` is an ID or a unique name. Every command accepts `--json`.
 
-**SSH, scp and rsync.** fcvm keeps its SSH state apart from `~/.ssh`, in
+**SSH, scp and rsync.** snark keeps its SSH state apart from `~/.ssh`, in
 `~/.local/share/fcvm/ssh/` (0700): each VM's key pair and host key in `<vm-id>/`, a generated
 `config` with a `Host` entry per VM (its id, and its name if unique and without dots), and the
-socket of fcvm's own ssh-agent, which holds only VM keys. `fcvm ssh`, `fcvm scp` and `fcvm rsync`
+socket of snark's own ssh-agent, which holds only VM keys. `snark ssh`, `snark scp` and `snark rsync`
 fetch missing credentials, start that agent if needed, and run the real `ssh`, `scp` or `rsync`
 with `-F ~/.local/share/fcvm/ssh/config` (rsync: `-e "ssh -F …"`). All other arguments are passed
 through unchanged; in `scp`/`rsync` arguments, `VM:path` and `user@VM:path` refer to VMs by name or
@@ -369,36 +369,36 @@ agent or keys are involved, and host keys are checked strictly against the ones 
 SSH connections are multiplexed per VM (`ControlMaster`, kept for 10 minutes).
 
 ```sh
-fcvm ssh web                              # interactive shell
-fcvm ssh web -L 8080:localhost:80         # ssh options before the command
-fcvm scp -r ./project web:                # copy a working copy, no repository access needed
-fcvm rsync -a --exclude target/ ./project/ web:project/
-fcvm rsync -a web:project/out/ ./out/     # and back
+snark ssh web                             # interactive shell
+snark ssh web -L 8080:localhost:80        # ssh options before the command
+snark scp -r ./project web:               # copy a working copy, no repository access needed
+snark rsync -a --exclude target/ ./project/ web:project/
+snark rsync -a web:project/out/ ./out/    # and back
 ```
 
-rsync must be installed in the VM (`fcvm ssh web sudo apt-get install -y rsync`); scp needs nothing
-extra. For other tools, `eval "$(fcvm agent env)"` points `SSH_AUTH_SOCK` at fcvm's agent in the
+rsync must be installed in the VM (`snark ssh web sudo apt-get install -y rsync`); scp needs nothing
+extra. For other tools, `eval "$(snark agent env)"` points `SSH_AUTH_SOCK` at snark's agent in the
 current shell, and `Include "~/.local/share/fcvm/ssh/config"` in `~/.ssh/config` makes plain
 `ssh <vm>` work. Credentials cached by older versions in `~/.local/share/fcvm/vms/` are moved
 automatically.
 
-By default `fcvm` starts the agent on first use and it runs until `fcvm agent stop` or logout of the
-machine. On Linux, `fcvm agent install` runs it instead as the systemd user service
+By default `snark` starts the agent on first use and it runs until `snark agent stop` or logout of the
+machine. On Linux, `snark agent install` runs it instead as the systemd user service
 `fcvm-agent.service` (`~/.config/systemd/user/`), started with your session and restarted if it
-dies; it loads all saved VM keys when it starts. `fcvm agent start`/`stop` then start and stop that
-service, and `fcvm agent uninstall` removes it. The unit refers to the `fcvm` binary by its current
-path, so run `fcvm agent install` again if the binary moves. macOS has no systemd; there the agent
+dies; it loads all saved VM keys when it starts. `snark agent start`/`stop` then start and stop that
+service, and `snark agent uninstall` removes it. The unit refers to the `snark` binary by its current
+path, so run `snark agent install` again if the binary moves. macOS has no systemd; there the agent
 is started on demand.
 
 `fcvm-tui` keys: arrows or `j`/`k` select, `c` create, `s` start/stop, `d` delete, `a` LAN access
 (list, add and revoke grants), `l` console,
 `Enter` SSH into the selected VM (the TUI resumes afterwards), `r` refresh, `?` help, `q` quit.
 
-`client/fcvm.sh` is an older bash client (needs curl and jq), served at `/fcvm.sh` for platforms
+`client/snark.sh` is an older bash client (needs curl and jq), served at `/snark.sh` for platforms
 without a prebuilt binary.
 
 Other public download endpoints: `GET /dl` (platforms and checksums),
-`GET /dl/<platform>/<fcvm|fcvm-tui>[.sha256]`, and `GET /fcvm` (the Linux x86_64 CLI).
+`GET /dl/<platform>/<snark|fcvm-tui>[.sha256]`, and `GET /snark` (the Linux x86_64 CLI).
 
 ## Client computers and tokens
 
@@ -410,29 +410,29 @@ computer has its own token; the token in `/etc/microvm/api-token` is the **admin
 - The **admin token** sees every VM, with its owner, and manages clients and ownership. VMs created
   with the admin token are owned by the admin.
 
-Registering a computer: run `fcvm login` on it and paste the admin token. The client registers
+Registering a computer: run `snark login` on it and paste the admin token. The client registers
 itself under its hostname (or `--name`), stores only its own token in `~/.config/fcvm/token`, and
 discards the admin token. If VMs owned by the admin exist, it offers to take them over (`--adopt`
 does so without asking). Logging in again under a name that exists requires `--replace`, which
 issues a new token and invalidates the old one; the VMs stay with the client.
 
-Without handing the admin token to the computer: run `fcvm clients add <name>` where the admin token
-is available, and on the new computer `fcvm login` with the printed token.
+Without handing the admin token to the computer: run `snark clients add <name>` where the admin token
+is available, and on the new computer `snark login` with the printed token.
 
 ```sh
-fcvm clients                      # id, name, VM count, last use, last IP
-fcvm clients add ci-runner        # prints the new client's token once
-fcvm clients rm old-laptop        # refused while it owns VMs; --delete-vms deletes them
-fcvm transfer web laptop          # or: fcvm transfer web admin
-fcvm whoami
+snark clients                     # id, name, VM count, last use, last IP
+snark clients add ci-runner       # prints the new client's token once
+snark clients rm old-laptop       # refused while it owns VMs; --delete-vms deletes them
+snark transfer web laptop         # or: snark transfer web admin
+snark whoami
 ```
 
 On a computer logged in as a client, these commands ask for the admin token (or read
-`FCVM_ADMIN_TOKEN`). `fcvm login --admin` stores the admin token itself, for an administrator's
+`FCVM_ADMIN_TOKEN`). `snark login --admin` stores the admin token itself, for an administrator's
 machine.
 
 fcvmd keeps clients in `/var/lib/microvm/clients.json` (0600) with only a SHA-256 hash of each
-token. `fcvm-top` on the server shows each VM's owner. The bash client `client/fcvm.sh` works with
+token. `fcvm-top` on the server shows each VM's owner. The bash client `client/snark.sh` works with
 either kind of token but cannot register clients.
 
 ## Monitoring
@@ -475,13 +475,13 @@ individual LAN machines is granted per VM, per destination IP, protocol (TCP or 
 port range, and can be revoked at any time:
 
 ```sh
-fcvm allow web 192.168.1.20:445 --ttl 2h --note "file share"
-fcvm allow web 192.168.1.30:8000-8100 192.168.1.30:5353/udp
-fcvm grants web
-fcvm revoke web 192.168.1.20:445        # or a grant id, or --all
+snark allow web 192.168.1.20:445 --ttl 2h --note "file share"
+snark allow web 192.168.1.30:8000-8100 192.168.1.30:5353/udp
+snark grants web
+snark revoke web 192.168.1.20:445       # or a grant id, or --all
 ```
 
-`fcvm allow <vm>` without targets lists the current grants and prompts for new ones; in `fcvm-tui`,
+`snark allow <vm>` without targets lists the current grants and prompts for new ones; in `fcvm-tui`,
 `a` opens the same view for the selected VM.
 
 - Destinations must lie in `EGRESS_GRANT_NETS`, by default the subnets of the host's default-route
@@ -540,8 +540,8 @@ each command through a separate `ssh host command`.
 - **SSH to VMs** is key-only, so there is no login throttling. A kernel-level ceiling drops new
   connections above `NET_SSH_NEWCONN_PER_MIN` (default 1200 per minute, per source IP and VM). Guest
   sshd allows `MaxStartups 100:30:300` and `MaxSessions 64`. Reusing connections
-  (`-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cm-%C`, as `fcvm ssh`,
-  `fcvm scp` and `fcvm rsync` do)
+  (`-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cm-%C`, as `snark ssh`,
+  `snark scp` and `snark rsync` do)
   avoids most new connections altogether.
 - **API, failed authentication**: after `AUTH_FAIL_LIMIT` (10) failures within `AUTH_FAIL_WINDOW`
   (300 s), further requests with an invalid token from that IP get `429`. Requests with a valid
@@ -555,7 +555,7 @@ each command through a separate `ssh host command`.
 
 - **Logs**: `journalctl -u fcvmd`, `journalctl -u 'microvm@*'`; per VM in
   `/var/lib/microvm/vms/<id>/provision.log` and `console.log`.
-- **Running VMs**: `systemctl list-units 'microvm@*'`, `sudo fcvm-top`, or `fcvm ls`.
+- **Running VMs**: `systemctl list-units 'microvm@*'`, `sudo fcvm-top`, or `snark ls`.
 - **Restarts**: restarting fcvmd does not affect running VMs. Stopping a `microvm@<id>` unit shuts
   the guest down (Ctrl-Alt-Del, then a kill after `STOP_GRACE_SECONDS`); this also happens on host
   shutdown.
@@ -588,7 +588,7 @@ STATE_DIR=$PWD/build MICROVM_CONF=/dev/null scripts/build-image.sh debian-13
 
 The installer uses `build/images/<image>` if present instead of building again.
 
-**Rust binaries**: `client-rs/build-dist.sh` builds `fcvm` and `fcvm-tui` for all client platforms
+**Rust binaries**: `client-rs/build-dist.sh` builds `snark` and `fcvm-tui` for all client platforms
 into `client/dist/`, and `fcvm-top` for the build host into `bin/`. It needs rustup with the
 `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and
 `x86_64-apple-darwin` targets, [zig](https://ziglang.org/) and

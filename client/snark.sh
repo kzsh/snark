@@ -1,19 +1,19 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# fcvm - client for the fcvmd microVM API.
-#   install: curl -fsSL https://<server>:8443/fcvm -o ~/.local/bin/fcvm && chmod +x ~/.local/bin/fcvm
+# snark - client for the fcvmd microVM API.
+#   install: curl -fsSL https://<server>:8443/snark.sh -o ~/.local/bin/snark && chmod +x ~/.local/bin/snark
 #   auth:    export FCVM_TOKEN=<token>   (or put it in ~/.config/fcvm/token, mode 600)
 #   server:  FCVM_URL defaults to the server this copy was downloaded from; override with FCVM_URL=...
 #            self-signed server: FCVM_CACERT=cert.pem (or FCVM_INSECURE=1)
-#   fcvm create [vcpus] [mem_mib] [disk_gib] [ttl_seconds]   # waits, saves ./<id>.key + ./<id>.known_hosts
-#   fcvm create-async [...]          # returns immediately with job/vm id
-#   fcvm status <id> [wait_seconds]  # long-polls while provisioning
-#   fcvm creds <id>                  # fetch credentials, save key + known_hosts
-#   fcvm ssh <id> [cmd...]           # ssh using saved files (connection is multiplexed/reused for 10 min)
-#   fcvm list | images | console <id> | start <id> | stop <id> | delete <id>
+#   snark create [vcpus] [mem_mib] [disk_gib] [ttl_seconds]   # waits, saves ./<id>.key + ./<id>.known_hosts
+#   snark create-async [...]         # returns immediately with job/vm id
+#   snark status <id> [wait_seconds] # long-polls while provisioning
+#   snark creds <id>                 # fetch credentials, save key + known_hosts
+#   snark ssh <id> [cmd...]          # ssh using saved files (connection is multiplexed/reused for 10 min)
+#   snark list | images | console <id> | start <id> | stop <id> | delete <id>
 set -euo pipefail
 usage() { awk 'NR>1 && /^#/ {if (/SPDX-License-Identifier/) next; sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; }
-FCVM_DEFAULT_URL="__FCVM_DEFAULT_URL__"   # filled in by the server when downloaded from /fcvm
+FCVM_DEFAULT_URL="__FCVM_DEFAULT_URL__"   # filled in by the server when downloaded from /snark.sh
 cmd=${1:-help}; shift || true
 case "$cmd" in help|-h|--help) usage; exit 0 ;; esac
 if [ -z "${FCVM_URL:-}" ]; then
@@ -48,7 +48,7 @@ case "$cmd" in
     create-async) "${CURL[@]}" -H 'Content-Type: application/json' -d "$(body "$@")" "$FCVM_URL/v1/vms" | jq . ;;
     status)  "${CURL[@]}" "$FCVM_URL/v1/vms/$1?wait=${2:-0}" | jq . ;;
     creds)   "${CURL[@]}" "$FCVM_URL/v1/vms/$1/credentials?wait=${2:-300}" | save_creds ;;
-    ssh)     # multiplexed: repeated `fcvm ssh <id> cmd` calls reuse one TCP/ssh connection (fast, flood-limit friendly)
+    ssh)     # multiplexed: repeated `snark ssh <id> cmd` calls reuse one TCP/ssh connection (fast, flood-limit friendly)
              id=$1; shift; read -r u h p < "$id.target"; mkdir -p "${XDG_RUNTIME_DIR:-/tmp}/fcvm-ssh"
              exec ssh -i "$id.key" -o UserKnownHostsFile="$id.known_hosts" -o StrictHostKeyChecking=yes \
                  -o ControlMaster=auto -o ControlPersist=10m -o ControlPath="${XDG_RUNTIME_DIR:-/tmp}/fcvm-ssh/%C" \

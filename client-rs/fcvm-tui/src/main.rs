@@ -548,7 +548,7 @@ fn ui(f: &mut Frame, app: &mut App) {
         .unwrap_or("never".into());
     let mut h = vec![
         Span::styled(
-            " fcvm ",
+            " snark ",
             Style::new().bg(Color::Blue).fg(Color::White).bold(),
         ),
         Span::raw(format!(
@@ -693,9 +693,9 @@ fn ui(f: &mut Frame, app: &mut App) {
                 kv(
                     "connect",
                     if cache::load(&v.id).is_some() {
-                        format!("fcvm ssh {}   (credentials cached)", v.id)
+                        format!("snark ssh {}   (credentials cached)", v.id)
                     } else {
-                        format!("fcvm ssh {}   (Enter here)", v.id)
+                        format!("snark ssh {}   (Enter here)", v.id)
                     },
                 ),
                 kv("owner", v.owner_name.clone().unwrap_or_else(|| "-".into())),

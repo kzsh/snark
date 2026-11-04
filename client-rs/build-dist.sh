@@ -16,7 +16,7 @@ for t in "${!PLAT[@]}"; do
     echo ">> $t"
     cargo zigbuild --release --target "$t" -q -p fcvm-cli -p fcvm-tui
     mkdir -p "$OUT/${PLAT[$t]}"
-    for b in fcvm fcvm-tui; do install -m 0755 "target/$t/release/$b" "$OUT/${PLAT[$t]}/$b"; done
+    for b in snark fcvm-tui; do install -m 0755 "target/$t/release/$b" "$OUT/${PLAT[$t]}/$b"; done
 done
 # server-side monitor for this host's architecture -> ../bin/fcvm-top (installed by setup/install.sh)
 case "$(uname -m)" in x86_64) ST=x86_64-unknown-linux-musl ;; aarch64) ST=aarch64-unknown-linux-musl ;; esac
@@ -54,5 +54,5 @@ TXT
 } > "$OUT/THIRD-PARTY-LICENSES"
 grep -q 'musl as a whole is licensed' "$OUT/THIRD-PARTY-LICENSES" || { echo "musl COPYRIGHT missing" >&2; exit 1; }
 
-( cd "$OUT" && find . -type f -name 'fcvm*' ! -name '*.sha256' | sort | xargs sha256sum ) > "$OUT/SHA256SUMS"
+( cd "$OUT" && find . -type f \( -name 'snark*' -o -name 'fcvm-tui*' \) ! -name '*.sha256' | sort | xargs sha256sum ) > "$OUT/SHA256SUMS"
 cat "$OUT/SHA256SUMS"

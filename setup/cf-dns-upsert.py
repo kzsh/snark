@@ -61,7 +61,7 @@ def main():
     code, resp = call(token, "GET", f"/zones/{zid}/dns_records?type=A&name={fqdn}")
     if code != 200 or not resp.get("success"):
         sys.exit(f"listing records in zone {zone['name']} failed: HTTP {code} {errs(resp)}")
-    body = {"type": "A", "name": fqdn, "content": ip, "ttl": 300, "proxied": False, "comment": "microvm-host"}
+    body = {"type": "A", "name": fqdn, "content": ip, "ttl": 300, "proxied": False, "comment": "snark"}
     recs = resp["result"]
     if not recs:
         code, resp = call(token, "POST", f"/zones/{zid}/dns_records", body)

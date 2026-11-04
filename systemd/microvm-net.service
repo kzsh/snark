@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 [Unit]
-Description=microvm-host networking (bridge, tap pool, NAT/DNAT, isolation)
+Description=snark networking (bridge, tap pool, NAT/DNAT, isolation)
 Wants=network-online.target
 After=network-online.target docker.service ufw.service
 Before=fcvmd.service
