@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 [Unit]
 Description=microVM %i (firecracker inside jailer)
-After=microvm-net.service
+After=snark-net.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 # jail-run.sh validates the id, derives the per-VM uid from its slot, cleans stale jail state, execs the jailer
-ExecStart=/opt/microvm/setup/jail-run.sh %i
+ExecStart=/opt/snark/setup/jail-run.sh %i
 # graceful: Ctrl-Alt-Del to the guest, wait, then systemd kills what is left
-ExecStop=/opt/microvm/setup/jail-stop.sh %i
-ExecStopPost=/opt/microvm/setup/jail-clean.sh %i
+ExecStop=/opt/snark/setup/jail-stop.sh %i
+ExecStopPost=/opt/snark/setup/jail-clean.sh %i
 StandardInput=null
-StandardOutput=truncate:/var/lib/microvm/vms/%i/console.log
+StandardOutput=truncate:/var/lib/snark/vms/%i/console.log
 StandardError=inherit
 TimeoutStopSec=30
 KillMode=control-group

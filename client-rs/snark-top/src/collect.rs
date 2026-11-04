@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Data collection from the server's own files: microvm.conf, VM state dirs, /proc, /sys, systemd.
+//! Data collection from the server's own files: snark.conf, VM state dirs, /proc, /sys, systemd.
 
-use fcvm_core::Vm;
+use snark_core::Vm;
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -50,7 +50,7 @@ impl ServerConf {
             .unwrap_or(default)
     }
     pub fn state_dir(&self) -> PathBuf {
-        PathBuf::from(self.get("STATE_DIR", "/var/lib/microvm"))
+        PathBuf::from(self.get("STATE_DIR", "/var/lib/snark"))
     }
 }
 
@@ -264,7 +264,7 @@ impl Collector {
             s.notes
                 .push(format!("cannot read {} (run with sudo)", vms_dir.display()));
         }
-        // client id -> name, for the owner column (clients.json is written by fcvmd)
+        // client id -> name, for the owner column (clients.json is written by snarkd)
         let client_names: HashMap<String, String> =
             fs::read_to_string(state_dir.join("clients.json"))
                 .ok()
@@ -281,7 +281,7 @@ impl Collector {
                 .collect();
         for e in entries {
             let id = e.file_name().to_string_lossy().to_string();
-            if !fcvm_core::is_vm_id(&id) {
+            if !snark_core::is_vm_id(&id) {
                 continue;
             }
             let vm: Option<Vm> = fs::read_to_string(e.path().join("state.json"))
@@ -418,7 +418,7 @@ impl Collector {
 
     fn slow_info(&self) -> SlowInfo {
         let mut si = SlowInfo::default();
-        for unit in ["fcvmd.service", "microvm-net.service", "certbot.timer"] {
+        for unit in ["snarkd.service", "snark-net.service", "certbot.timer"] {
             let out = cmd_out(
                 "systemctl",
                 &[
@@ -454,7 +454,7 @@ impl Collector {
 
         // API liveness (local, TLS not verified: loopback health probe only)
         let port = self.conf.num("API_PORT", 8443);
-        let cfg = fcvm_core::Config {
+        let cfg = snark_core::Config {
             url: format!("https://127.0.0.1:{port}"),
             token: String::new(),
             cacert: None,
@@ -464,14 +464,14 @@ impl Collector {
         };
         let t0 = Instant::now();
         si.api = Some(
-            fcvm_core::Api::new(cfg)
+            snark_core::Api::new(cfg)
                 .and_then(|a| a.health())
                 .map(|_| t0.elapsed().as_millis())
                 .map_err(|e| e.message),
         );
 
         // certificate
-        let cert = self.conf.get("TLS_CERT", "/etc/microvm/tls/cert.pem");
+        let cert = self.conf.get("TLS_CERT", "/etc/snark/tls/cert.pem");
         let out = cmd_out(
             "openssl",
             &[
@@ -509,7 +509,7 @@ impl Collector {
             String::new()
         };
         if let Some(end) = end {
-            let days = (end - fcvm_core::now() as i64) / 86400;
+            let days = (end - snark_core::now() as i64) / 86400;
             si.cert = Some((cn("subject="), days, cn("issuer=")));
         }
 
@@ -517,7 +517,7 @@ impl Collector {
         let j = Command::new("journalctl")
             .args([
                 "-u",
-                "fcvmd",
+                "snarkd",
                 "--since",
                 "-1h",
                 "-o",
@@ -566,7 +566,7 @@ fn fill_proc(
     }
     next.insert(p.pid, p.ticks);
     let started = boot_time + (p.start_ticks as f64 / clk) as u64;
-    row.proc_uptime_s = Some(fcvm_core::now().saturating_sub(started));
+    row.proc_uptime_s = Some(snark_core::now().saturating_sub(started));
 }
 
 // ---- /proc helpers --------------------------------------------------------------------------
@@ -754,7 +754,7 @@ fn list_vm_units() -> HashMap<String, String> {
             "--plain",
             "--no-legend",
             "--no-pager",
-            "microvm@vm-*.service",
+            "snark@vm-*.service",
         ],
     )
     .lines()
@@ -762,7 +762,7 @@ fn list_vm_units() -> HashMap<String, String> {
         let f: Vec<&str> = l.split_whitespace().collect();
         let id = f
             .first()?
-            .strip_prefix("microvm@")?
+            .strip_prefix("snark@")?
             .strip_suffix(".service")?;
         Some((id.to_string(), format!("{}/{}", f.get(2)?, f.get(3)?)))
     })

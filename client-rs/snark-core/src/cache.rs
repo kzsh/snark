@@ -2,7 +2,7 @@
 //! Local SSH state for VMs, kept apart from the user's own `~/.ssh`:
 //!
 //! ```text
-//! $DATA/fcvm/ssh/              (0700)
+//! $DATA/snark/ssh/              (0700)
 //!   config                     generated ssh_config: one Host block per VM (id, and name alias)
 //!   agent.sock, agent.pid      snark's own ssh-agent, holding only VM keys
 //!   cm/<vm-id>                 ControlMaster sockets
@@ -11,7 +11,7 @@
 //!   <vm-id>/meta.json          id, name, user, host, port
 //! ```
 //!
-//! ssh, scp and rsync are run with `-F $DATA/fcvm/ssh/config`, so neither `~/.ssh/config`,
+//! ssh, scp and rsync are run with `-F $DATA/snark/ssh/config`, so neither `~/.ssh/config`,
 //! `~/.ssh/known_hosts` nor the user's own agent and keys are used. The config can also be
 //! `Include`d from `~/.ssh/config` to use plain `ssh <vm>`.
 
@@ -47,7 +47,7 @@ impl Cached {
     }
 }
 
-/// `$DATA/fcvm/ssh`
+/// `$DATA/snark/ssh`
 pub fn ssh_dir() -> PathBuf {
     data_dir().join("ssh")
 }
@@ -95,8 +95,8 @@ fn prepare() -> Result<()> {
     Ok(())
 }
 
-/// Move credentials cached by older versions (`$DATA/fcvm/vms/<id>/`) into `$DATA/fcvm/ssh/<id>/`.
-/// The old `$DATA/fcvm/ssh_config` becomes an `Include` of the new config, so an existing
+/// Move credentials cached by older versions (`$DATA/snark/vms/<id>/`) into `$DATA/snark/ssh/<id>/`.
+/// The old `$DATA/snark/ssh_config` becomes an `Include` of the new config, so an existing
 /// `Include` line in `~/.ssh/config` keeps working.
 fn migrate_old_layout() {
     let old = data_dir().join("vms");
@@ -365,9 +365,9 @@ pub fn agent_alive() -> bool {
 
 // ---- optional systemd user service for the agent ---------------------------------------------
 
-pub const AGENT_UNIT: &str = "fcvm-agent.service";
+pub const AGENT_UNIT: &str = "snark-agent.service";
 
-/// `~/.config/systemd/user/fcvm-agent.service` (honours XDG_CONFIG_HOME)
+/// `~/.config/systemd/user/snark-agent.service` (honours XDG_CONFIG_HOME)
 pub fn agent_unit_path() -> PathBuf {
     crate::config::config_dir()
         .parent()

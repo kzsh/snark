@@ -5,12 +5,12 @@ DefaultDependencies=no
 After=local-fs.target systemd-remount-fs.service
 Before=systemd-networkd.service ssh.service network-pre.target sysinit.target
 Wants=network-pre.target
-ConditionKernelCommandLine=fcvm.user
+ConditionKernelCommandLine=snark.user
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/sbin/fcvm-init
+ExecStart=/usr/local/sbin/snark-init
 
 [Install]
 WantedBy=sysinit.target

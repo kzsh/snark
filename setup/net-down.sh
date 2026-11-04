@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Root-only. Removes everything net-up.sh created. Safe to run repeatedly.
 set -uo pipefail
-. "${MICROVM_CONF:-/etc/microvm/microvm.conf}"
+. "${SNARK_CONF:-/etc/snark/snark.conf}"
 
 del_jumps() { # table chain target
     while iptables -t "$1" -S "$2" 2>/dev/null | grep -q -- "-j $3\$"; do
@@ -11,13 +11,13 @@ del_jumps() { # table chain target
     done
     iptables -t "$1" -F "$3" 2>/dev/null; iptables -t "$1" -X "$3" 2>/dev/null
 }
-del_jumps filter FORWARD FCVM-FWD
-iptables -F FCVM-EGRESS 2>/dev/null; iptables -X FCVM-EGRESS 2>/dev/null
-del_jumps filter INPUT FCVM-IN
-del_jumps filter INPUT FCVM-API
-del_jumps nat PREROUTING FCVM-DNAT
-del_jumps nat OUTPUT FCVM-DNAT
-del_jumps nat POSTROUTING FCVM-SNAT
+del_jumps filter FORWARD SNARK-FWD
+iptables -F SNARK-EGRESS 2>/dev/null; iptables -X SNARK-EGRESS 2>/dev/null
+del_jumps filter INPUT SNARK-IN
+del_jumps filter INPUT SNARK-API
+del_jumps nat PREROUTING SNARK-DNAT
+del_jumps nat OUTPUT SNARK-DNAT
+del_jumps nat POSTROUTING SNARK-SNAT
 
 [ "${IPT_ONLY:-0}" = 1 ] && exit 0
 for t in $(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep '^fctap[0-9]*$'); do

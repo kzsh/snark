@@ -3,13 +3,13 @@
 Description=snark networking (bridge, tap pool, NAT/DNAT, isolation)
 Wants=network-online.target
 After=network-online.target docker.service ufw.service
-Before=fcvmd.service
+Before=snarkd.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/opt/microvm/setup/net-up.sh
-# Intentionally no ExecStop: running VMs keep their taps. Full teardown: /opt/microvm/setup/net-down.sh
+ExecStart=/opt/snark/setup/net-up.sh
+# Intentionally no ExecStop: running VMs keep their taps. Full teardown: /opt/snark/setup/net-down.sh
 
 [Install]
 WantedBy=multi-user.target

@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 [Unit]
-Description=fcvmd - Firecracker Debian microVM provisioning API
-Wants=microvm-net.service network-online.target
-After=microvm-net.service network-online.target dbus.service polkit.service
+Description=snarkd - Firecracker Debian microVM provisioning API
+Wants=snark-net.service network-online.target
+After=snark-net.service network-online.target dbus.service polkit.service
 
 [Service]
 Type=simple
-User=microvm
-Group=microvm
+User=snark
+Group=snark
 SupplementaryGroups=kvm
-Environment=MICROVM_CONF=/etc/microvm/microvm.conf
-Environment=TMPDIR=/var/lib/microvm/tmp
-ExecStart=/usr/bin/python3 -u /opt/microvm/service/fcvmd.py
+Environment=SNARK_CONF=/etc/snark/snark.conf
+Environment=TMPDIR=/var/lib/snark/tmp
+ExecStart=/usr/bin/python3 -u /opt/snark/service/snarkd.py
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2
@@ -22,7 +22,7 @@ TasksMax=infinity
 
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/microvm
+ReadWritePaths=/var/lib/snark
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes

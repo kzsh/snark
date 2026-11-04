@@ -246,7 +246,7 @@ pub struct NewClient {
 }
 
 /// Client tokens start with this prefix; anything else is treated as the admin token.
-pub const CLIENT_TOKEN_PREFIX: &str = "fcvmc_";
+pub const CLIENT_TOKEN_PREFIX: &str = "snarkc_";
 
 /// Turn a hostname into a valid client name ([a-z0-9][a-z0-9._-]{0,31}).
 pub fn client_name_from_host(host: &str) -> String {

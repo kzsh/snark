@@ -1,25 +1,25 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# Root-only. Run by microvm-egress.service (which fcvmd may start through the polkit rule) and at
-# the end of net-up.sh. Atomically replaces the FCVM-EGRESS chain with the per-VM egress grants
+# Root-only. Run by snark-egress.service (which snarkd may start through the polkit rule) and at
+# the end of net-up.sh. Atomically replaces the SNARK-EGRESS chain with the per-VM egress grants
 # listed in $STATE_DIR/egress/rules.
 #
-# That file is written by fcvmd as the unprivileged service user, so it is parsed as untrusted
+# That file is written by snarkd as the unprivileged service user, so it is parsed as untrusted
 # input. One grant per line:
 #     <guest-ip> <tcp|udp> <dest-ip> <port>[-<port>]
 # guest-ip must be a slot address on the guest bridge. If any line is invalid, nothing from the
 # file is applied: the chain is emptied (all grants revoked) and the script fails.
 set -euo pipefail
 set -f
-. "${MICROVM_CONF:-/etc/microvm/microvm.conf}"
-STATE_DIR=${STATE_DIR:-/var/lib/microvm}
+. "${SNARK_CONF:-/etc/snark/snark.conf}"
+STATE_DIR=${STATE_DIR:-/var/lib/snark}
 SLOT_IP_OFFSET=${SLOT_IP_OFFSET:-10}
 F="$STATE_DIR/egress/rules"
 MAX_LINES=4096
-CHAIN=FCVM-EGRESS
+CHAIN=SNARK-EGRESS
 
 if ! iptables -w -n -L "$CHAIN" >/dev/null 2>&1; then
-    echo "egress: chain $CHAIN does not exist (microvm-net not started); nothing to do"
+    echo "egress: chain $CHAIN does not exist (snark-net not started); nothing to do"
     exit 0
 fi
 

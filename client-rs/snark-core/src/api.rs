@@ -12,7 +12,7 @@ use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Blocking client for the fcvmd API. Cheap to clone (shares the connection pool).
+/// Blocking client for the snarkd API. Cheap to clone (shares the connection pool).
 #[derive(Clone)]
 pub struct Api {
     pub config: Config,
@@ -62,7 +62,7 @@ impl Api {
             // ureq lets the agent's connect timeout replace the request deadline while
             // connecting, so it must not exceed `timeout`
             .timeout_connect(timeout.map_or(CONNECT_TIMEOUT, |t| t.min(CONNECT_TIMEOUT)))
-            .user_agent(concat!("fcvm/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("snark/", env!("CARGO_PKG_VERSION")))
             .build();
         Ok(Api {
             config,
@@ -110,7 +110,7 @@ impl Api {
             Err(ureq::Error::Transport(t)) => {
                 let s = t.to_string();
                 let hint = if s.contains("UnknownIssuer") {
-                    " (self-signed server? pass --cacert cert.pem / FCVM_CACERT)"
+                    " (self-signed server? pass --cacert cert.pem / SNARK_CACERT)"
                 } else if s.contains("CaUsedAsEndEntity") {
                     " (server cert is a CA cert; regenerate it with CA:FALSE, or use --insecure)"
                 } else {

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Configuration resolution, in priority order:
-//!   url:   --url / FCVM_URL > $CONFIG/fcvm/url > URL baked into this binary by the serving fcvmd
-//!   token: --token / FCVM_TOKEN > FCVM_TOKEN_FILE > $CONFIG/fcvm/token
-//!   tls:   --cacert / FCVM_CACERT (extra CA, PEM), --insecure / FCVM_INSECURE=1
+//!   url:   --url / SNARK_URL > $CONFIG/snark/url > URL baked into this binary by the serving snarkd
+//!   token: --token / SNARK_TOKEN > SNARK_TOKEN_FILE > $CONFIG/snark/token
+//!   tls:   --cacert / SNARK_CACERT (extra CA, PEM), --insecure / SNARK_INSECURE=1
 
 use crate::{Error, Result};
 use std::fs;
@@ -11,12 +11,12 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 // ---- URL slot -------------------------------------------------------------------------------
-// fcvmd rewrites the bytes after this marker in the served binary with its own https URL
+// snarkd rewrites the bytes after this marker in the served binary with its own https URL
 // (NUL-padded). Only the slot itself may contain the marker, so it is never used elsewhere.
 const SLOT_LEN: usize = 256;
-const MARK_LEN: usize = 21;
+const MARK_LEN: usize = 22;
 const fn make_slot() -> [u8; SLOT_LEN] {
-    let mark: &[u8; MARK_LEN] = b"FCVM_URL_SLOT_7f3a9c:";
+    let mark: &[u8; MARK_LEN] = b"SNARK_URL_SLOT_7f3a9c:";
     let mut a = [0u8; SLOT_LEN];
     let mut i = 0;
     while i < MARK_LEN {
@@ -28,7 +28,7 @@ const fn make_slot() -> [u8; SLOT_LEN] {
 #[used]
 static URL_SLOT: [u8; SLOT_LEN] = make_slot();
 
-/// URL written into this binary by the fcvmd server it was downloaded from, if any.
+/// URL written into this binary by the snarkd server it was downloaded from, if any.
 pub fn embedded_url() -> Option<String> {
     // volatile read: the compiler must not constant-fold the (patched-after-build) bytes
     let slot: [u8; SLOT_LEN] = unsafe { std::ptr::read_volatile(&URL_SLOT) };
@@ -54,14 +54,14 @@ fn xdg(var: &str, fallback: &str) -> PathBuf {
     }
 }
 
-/// `$XDG_CONFIG_HOME/fcvm` (default `~/.config/fcvm`): url, token
+/// `$XDG_CONFIG_HOME/snark` (default `~/.config/snark`): url, token
 pub fn config_dir() -> PathBuf {
-    xdg("XDG_CONFIG_HOME", ".config").join("fcvm")
+    xdg("XDG_CONFIG_HOME", ".config").join("snark")
 }
 
-/// `$XDG_DATA_HOME/fcvm` (default `~/.local/share/fcvm`): cached credentials, ssh_config
+/// `$XDG_DATA_HOME/snark` (default `~/.local/share/snark`): cached credentials, ssh_config
 pub fn data_dir() -> PathBuf {
-    xdg("XDG_DATA_HOME", ".local/share").join("fcvm")
+    xdg("XDG_DATA_HOME", ".local/share").join("snark")
 }
 
 fn env_nonempty(k: &str) -> Option<String> {
@@ -103,8 +103,8 @@ impl Config {
         if let Some(u) = o.url.clone().filter(|u| !u.is_empty()) {
             return Some((u, "--url".into()));
         }
-        if let Some(u) = env_nonempty("FCVM_URL") {
-            return Some((u, "FCVM_URL".into()));
+        if let Some(u) = env_nonempty("SNARK_URL") {
+            return Some((u, "SNARK_URL".into()));
         }
         let p = config_dir().join("url");
         if let Some(u) = read_trimmed(&p) {
@@ -117,10 +117,10 @@ impl Config {
         if let Some(t) = o.token.clone().filter(|t| !t.is_empty()) {
             return Some((t, "--token".into()));
         }
-        if let Some(t) = env_nonempty("FCVM_TOKEN") {
-            return Some((t, "FCVM_TOKEN".into()));
+        if let Some(t) = env_nonempty("SNARK_TOKEN") {
+            return Some((t, "SNARK_TOKEN".into()));
         }
-        let p = env_nonempty("FCVM_TOKEN_FILE")
+        let p = env_nonempty("SNARK_TOKEN_FILE")
             .map(PathBuf::from)
             .unwrap_or_else(|| config_dir().join("token"));
         read_trimmed(&p).map(|t| (t, p.display().to_string()))
@@ -128,19 +128,19 @@ impl Config {
 
     pub fn resolve(o: Overrides) -> Result<Config> {
         let (url, url_source) = Self::resolve_url(&o)
-            .ok_or_else(|| Error::msg("no server URL: pass --url, set FCVM_URL, or run `snark login --url https://host:8443`"))?;
+            .ok_or_else(|| Error::msg("no server URL: pass --url, set SNARK_URL, or run `snark login --url https://host:8443`"))?;
         let (token, token_source) = Self::resolve_token(&o).ok_or_else(|| {
             Error::msg(format!(
-                "no API token: set FCVM_TOKEN, or run `snark login` (stores it in {})",
+                "no API token: set SNARK_TOKEN, or run `snark login` (stores it in {})",
                 config_dir().join("token").display()
             ))
         })?;
         let cacert = o
             .cacert
-            .or_else(|| env_nonempty("FCVM_CACERT").map(PathBuf::from));
+            .or_else(|| env_nonempty("SNARK_CACERT").map(PathBuf::from));
         let insecure = o.insecure
             || matches!(
-                env_nonempty("FCVM_INSECURE").as_deref(),
+                env_nonempty("SNARK_INSECURE").as_deref(),
                 Some("1") | Some("true") | Some("yes")
             );
         Ok(Config {

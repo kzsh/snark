@@ -29,10 +29,10 @@ chmod 0600 "$VM_DIR/id_ed25519"
 KEY_B64=$(base64 -w0 < "$VM_DIR/id_ed25519.pub")
 
 ARGS="console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro rootwait loglevel=4"
-ARGS+=" fcvm.hostname=$VM_ID fcvm.user=$GUEST_USER fcvm.key=$KEY_B64"
+ARGS+=" snark.hostname=$VM_ID snark.user=$GUEST_USER snark.key=$KEY_B64"
 NET=""
 if [ -n "${SLOT:-}" ]; then
-    ARGS+=" fcvm.ip=$GUEST_IP/24 fcvm.gw=$GATEWAY_IP fcvm.dns=$GUEST_DNS"
+    ARGS+=" snark.ip=$GUEST_IP/24 snark.gw=$GATEWAY_IP snark.dns=$GUEST_DNS"
     NET=$(printf '"network-interfaces": [{"iface_id": "eth0", "guest_mac": "%s", "host_dev_name": "%s"}],' "$GUEST_MAC" "$TAP")
 fi
 

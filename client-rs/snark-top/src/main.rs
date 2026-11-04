@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! fcvm-top: btop-style live monitor for an fcvmd microVM host. Run on the server (sudo).
+//! snark-top: btop-style live monitor for a snarkd microVM host. Run on the server (sudo).
 
 mod collect;
 
 use clap::Parser;
 use collect::{Collector, ServerConf, Snapshot, VmRow};
-use fcvm_core::{human_duration, sanitize_terminal_text, Api, Config};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -14,6 +13,7 @@ use ratatui::widgets::{
     Block, Cell, Clear, Gauge, Paragraph, Row, Sparkline, Table, TableState, Wrap,
 };
 use ratatui::Frame;
+use snark_core::{human_duration, sanitize_terminal_text, Api, Config};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -25,13 +25,13 @@ use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
-    name = "fcvm-top",
+    name = "snark-top",
     version,
-    about = "Live monitor for the fcvmd microVM host (run with sudo)"
+    about = "Live monitor for the snarkd microVM host (run with sudo)"
 )]
 struct Cli {
     /// Server config
-    #[arg(long, default_value = "/etc/microvm/microvm.conf")]
+    #[arg(long, default_value = "/etc/snark/snark.conf")]
     conf: PathBuf,
     /// Sample interval in milliseconds
     #[arg(long, default_value_t = 1000)]
@@ -160,7 +160,7 @@ impl App {
 
 /// Admin API client: token from the server's token file, loopback connection.
 fn admin_api(conf: &ServerConf) -> Result<Api, String> {
-    let tf = conf.get("TOKEN_FILE", "/etc/microvm/api-token");
+    let tf = conf.get("TOKEN_FILE", "/etc/snark/api-token");
     let token = std::fs::read_to_string(&tf).map_err(|e| format!("{tf}: {e} (run with sudo)"))?;
     let cfg = Config {
         url: format!("https://127.0.0.1:{}", conf.num("API_PORT", 8443)),
@@ -657,10 +657,10 @@ fn ui(f: &mut Frame, app: &mut App) {
         }
         Mode::Help => {
             let area = popup(f.area(), 70, 17);
-            let t = "\n  ↑/↓ j/k    select VM\n  Tab        details ↔ live serial console of the selected VM\n  s          stop / start (via the API)\n  R          restart (stop, wait, start)\n  d          delete (confirm)\n  a          show/hide HTTP access lines in events\n  q / Esc    quit\n\n  CPU% is per process (100 = one host core). NET out/in is from the\n  guest's view (tap rx/tx). SSH = established connections (needs\n  conntrack procfs). 'orphan' = firecracker with no VM state dir.\n  Data comes from /proc, /sys, systemd and the state dir directly, so\n  this keeps working when fcvmd is down.";
+            let t = "\n  ↑/↓ j/k    select VM\n  Tab        details ↔ live serial console of the selected VM\n  s          stop / start (via the API)\n  R          restart (stop, wait, start)\n  d          delete (confirm)\n  a          show/hide HTTP access lines in events\n  q / Esc    quit\n\n  CPU% is per process (100 = one host core). NET out/in is from the\n  guest's view (tap rx/tx). SSH = established connections (needs\n  conntrack procfs). 'orphan' = firecracker with no VM state dir.\n  Data comes from /proc, /sys, systemd and the state dir directly, so\n  this keeps working when snarkd is down.";
             f.render_widget(Clear, area);
             f.render_widget(
-                Paragraph::new(t).block(Block::bordered().title(" fcvm-top help ")),
+                Paragraph::new(t).block(Block::bordered().title(" snark-top help ")),
                 area,
             );
         }
@@ -778,7 +778,7 @@ fn render_details(f: &mut Frame, app: &App, area: Rect) {
                 status_style("orphan"),
             )));
             l.push(Line::from(
-                "kill it: sudo systemctl stop microvm@<id> (jailer) or kill <pid>",
+                "kill it: sudo systemctl stop snark@<id> (jailer) or kill <pid>",
             ));
         }
     }
@@ -850,7 +850,7 @@ fn journal_line(l: &str) -> Line<'static> {
         .next()
         .unwrap_or("")
         .to_string();
-    // fcvmd prefixes its own ISO timestamp; drop the duplicate
+    // snarkd prefixes its own ISO timestamp; drop the duplicate
     let msg = match msg.split_once(' ') {
         Some((first, rest)) if first.len() >= 19 && first.as_bytes().get(10) == Some(&b'T') => {
             rest.to_string()
@@ -873,7 +873,7 @@ fn journal_line(l: &str) -> Line<'static> {
     let unit_short = if unit == "systemd" {
         "systemd".to_string()
     } else {
-        unit.replace("python3", "fcvmd")
+        unit.replace("python3", "snarkd")
     };
     Line::from(vec![
         Span::raw(format!("{time} ")).dark_gray(),
@@ -904,11 +904,11 @@ fn spawn_journal(buf: Arc<Mutex<VecDeque<String>>>) {
                 "--no-pager",
                 "-q",
                 "-u",
-                "fcvmd",
+                "snarkd",
                 "-u",
-                "microvm-net",
+                "snark-net",
                 "-u",
-                "microvm@*",
+                "snark@*",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -999,7 +999,7 @@ fn run(app: &mut App, rx: Receiver<Msg>) -> std::io::Result<()> {
                                 let s = s.to_string();
                                 app.msg(format!("{id} is {s}"), true)
                             }
-                            None => app.msg("orphan process: not managed by fcvmd", true),
+                            None => app.msg("orphan process: not managed by snarkd", true),
                         }
                     }
                 }
@@ -1014,7 +1014,7 @@ fn main() {
     let conf = match ServerConf::load(&cli.conf) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("fcvm-top: {}: {e}", cli.conf.display());
+            eprintln!("snark-top: {}: {e}", cli.conf.display());
             std::process::exit(1);
         }
     };
@@ -1062,7 +1062,7 @@ fn main() {
     let r = run(&mut app, rx);
     ratatui::restore();
     if let Err(e) = r {
-        eprintln!("fcvm-top: {e}");
+        eprintln!("snark-top: {e}");
         std::process::exit(1);
     }
 }

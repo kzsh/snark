@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-//! snark: command-line client for the fcvmd Firecracker microVM API.
+//! snark: command-line client for the snarkd Firecracker microVM API.
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use clap_complete::CompleteEnv;
-use fcvm_core::{
+use serde_json::{json, Value};
+use snark_core::{
     cache, client_name_from_host, config, human_duration, parse_duration, Api, Config,
     CreateOutcome, CreateRequest, EgressGrant, EgressInfo, Error, GrantRequest, Overrides, Result,
     Vm,
 };
-use serde_json::{json, Value};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use std::process::{Command, ExitCode};
 #[command(
     name = "snark",
     version,
-    about = "Create and use Firecracker Debian microVMs via an fcvmd server"
+    about = "Create and use Firecracker Debian microVMs via a snarkd server"
 )]
 struct Cli {
     #[command(flatten)]
@@ -30,16 +30,16 @@ struct Cli {
 
 #[derive(Args)]
 struct Global {
-    /// Server URL [env: FCVM_URL] (default: ~/.config/fcvm/url, or the server this binary came from)
+    /// Server URL [env: SNARK_URL] (default: ~/.config/snark/url, or the server this binary came from)
     #[arg(long, global = true)]
     url: Option<String>,
-    /// API token [env: FCVM_TOKEN] (prefer ~/.config/fcvm/token or the env var; argv is visible in ps)
+    /// API token [env: SNARK_TOKEN] (prefer ~/.config/snark/token or the env var; argv is visible in ps)
     #[arg(long, global = true, hide = true)]
     token: Option<String>,
-    /// Extra CA certificate (PEM) for self-signed servers [env: FCVM_CACERT]
+    /// Extra CA certificate (PEM) for self-signed servers [env: SNARK_CACERT]
     #[arg(long, global = true)]
     cacert: Option<PathBuf>,
-    /// Skip TLS certificate verification [env: FCVM_INSECURE=1]
+    /// Skip TLS certificate verification [env: SNARK_INSECURE=1]
     #[arg(long, global = true)]
     insecure: bool,
     /// Machine-readable JSON output
@@ -62,7 +62,7 @@ enum Cmd {
         wait: u64,
     },
     /// Fetch credentials (waits until running) and cache them locally
-    /// Fetch credentials and save them to ~/.local/share/fcvm/ssh (all running VMs if none given)
+    /// Fetch credentials and save them to ~/.local/share/snark/ssh (all running VMs if none given)
     Creds {
         #[arg(add = vm_candidates())]
         vm: Option<String>,
@@ -94,7 +94,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<AgentCmd>,
     },
-    /// Print ssh_config for cached VMs (or one VM); the same is kept in ~/.local/share/fcvm/ssh_config
+    /// Print ssh_config for cached VMs (or one VM); the same is kept in ~/.local/share/snark/ssh_config
     SshConfig {
         #[arg(add = vm_candidates())]
         vm: Option<String>,
@@ -334,18 +334,18 @@ fn api(g: &Global) -> Result<Api> {
 }
 
 /// An API handle with the admin token: the configured token if it is the admin token, else
-/// FCVM_ADMIN_TOKEN, else a prompt on the terminal.
+/// SNARK_ADMIN_TOKEN, else a prompt on the terminal.
 fn admin_api(g: &Global) -> Result<Api> {
     let api = api(g)?;
     if !api.is_client_token() {
         return Ok(api);
     }
-    let token = match std::env::var("FCVM_ADMIN_TOKEN") {
+    let token = match std::env::var("SNARK_ADMIN_TOKEN") {
         Ok(t) if !t.trim().is_empty() => t,
         _ if io::stdin().is_terminal() => read_secret("admin token: ")?,
         _ => {
             return Err(Error::msg(
-                "this needs the admin token: set FCVM_ADMIN_TOKEN (this computer is logged in as a client)",
+                "this needs the admin token: set SNARK_ADMIN_TOKEN (this computer is logged in as a client)",
             ))
         }
     };
@@ -408,7 +408,11 @@ fn vm_line(v: &Vm) -> String {
     )
 }
 
-fn cached_json(c: &cache::Cached, creds: Option<&fcvm_core::Credentials>, show_key: bool) -> Value {
+fn cached_json(
+    c: &cache::Cached,
+    creds: Option<&snark_core::Credentials>,
+    show_key: bool,
+) -> Value {
     let mut v = json!({
         "vm_id": c.vm_id, "user": c.user, "host": c.host, "port": c.port,
         "key_path": c.key_path(), "known_hosts_path": c.known_hosts_path(),
@@ -474,7 +478,7 @@ fn rewrite_remote_args(g: &Global, args: &[String]) -> Result<(Vec<String>, Vec<
                 Ok(c) if c.vm_id == host || c.name == host => Some(c),
                 Ok(_) => None,
                 // a VM id that cannot be fetched is an error; anything else may be a real host
-                Err(err) if fcvm_core::is_vm_id(host) => return Err(err),
+                Err(err) if snark_core::is_vm_id(host) => return Err(err),
                 Err(_) => None,
             },
         };
@@ -984,7 +988,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             };
             if token.trim().len() < 32 {
                 return Err(Error::msg(
-                    "that does not look like an fcvmd token (expected 64 hex chars)",
+                    "that does not look like a snarkd token (expected 64 hex chars)",
                 ));
             }
             let mut o = overrides(g);
@@ -1079,7 +1083,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                                 .map(|t| {
                                     format!(
                                         "{} ago",
-                                        human_duration(fcvm_core::now().saturating_sub(t as u64))
+                                        human_duration(snark_core::now().saturating_sub(t as u64))
                                     )
                                 })
                                 .unwrap_or("never".into());

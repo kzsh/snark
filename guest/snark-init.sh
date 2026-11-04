@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 # First-boot / every-boot guest configuration for snark VMs.
-# All per-VM settings arrive on the kernel command line as fcvm.* parameters:
-#   fcvm.ip=172.30.0.10/24 fcvm.gw=172.30.0.1 fcvm.dns=1.1.1.1,9.9.9.9
-#   fcvm.hostname=vm-abc fcvm.user=debian fcvm.key=<base64 of authorized_keys line>
+# All per-VM settings arrive on the kernel command line as snark.* parameters:
+#   snark.ip=172.30.0.10/24 snark.gw=172.30.0.1 snark.dns=1.1.1.1,9.9.9.9
+#   snark.hostname=vm-abc snark.user=debian snark.key=<base64 of authorized_keys line>
 set -eu
 
 arg() {
@@ -13,14 +13,14 @@ arg() {
     return 0
 }
 
-log() { echo "fcvm-init: $*" > /dev/console 2>/dev/null || true; }
+log() { echo "snark-init: $*" > /dev/console 2>/dev/null || true; }
 
-IP=$(arg fcvm.ip)
-GW=$(arg fcvm.gw)
-DNS=$(arg fcvm.dns)
-HN=$(arg fcvm.hostname)
-USERNAME=$(arg fcvm.user)
-KEY_B64=$(arg fcvm.key)
+IP=$(arg snark.ip)
+GW=$(arg snark.gw)
+DNS=$(arg snark.dns)
+HN=$(arg snark.hostname)
+USERNAME=$(arg snark.user)
+KEY_B64=$(arg snark.key)
 : "${USERNAME:=debian}"
 
 # --- hostname ---------------------------------------------------------------
@@ -46,7 +46,7 @@ if [ -n "$IP" ]; then
         for d in $(echo "$DNS" | tr ',' ' '); do echo "DNS=$d"; done
         echo "LinkLocalAddressing=no"
         echo "IPv6AcceptRA=no"
-    } > /run/systemd/network/10-fcvm-eth0.network
+    } > /run/systemd/network/10-snark-eth0.network
 fi
 
 # --- user + authorized key --------------------------------------------------
@@ -54,8 +54,8 @@ if ! id "$USERNAME" >/dev/null 2>&1; then
     useradd -m -s /bin/bash -G sudo "$USERNAME"
     log "created user $USERNAME"
 fi
-echo "$USERNAME ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/90-fcvm
-chmod 0440 /etc/sudoers.d/90-fcvm
+echo "$USERNAME ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/90-snark
+chmod 0440 /etc/sudoers.d/90-snark
 if [ -n "$KEY_B64" ]; then
     HOME_DIR=$(getent passwd "$USERNAME" | cut -d: -f6)
     install -d -m 0700 -o "$USERNAME" -g "$USERNAME" "$HOME_DIR/.ssh"
@@ -66,5 +66,5 @@ fi
 
 # --- ssh host key (unique per VM, generated on first boot): Ed25519 only -----
 rm -f /etc/ssh/ssh_host_rsa_key* /etc/ssh/ssh_host_ecdsa_key* /etc/ssh/ssh_host_dsa_key*
-[ -s /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -C "root@${HN:-fcvm}" -f /etc/ssh/ssh_host_ed25519_key
+[ -s /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -C "root@${HN:-snark}" -f /etc/ssh/ssh_host_ed25519_key
 log "configured"

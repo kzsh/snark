@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""fcvmd - tiny HTTP(S) API that provisions Firecracker Debian microVMs with per-VM SSH credentials.
+"""snarkd - tiny HTTP(S) API that provisions Firecracker Debian microVMs with per-VM SSH credentials.
 
 All VM work is done by the shell scripts in ../scripts; this daemon handles auth, the
 job/state machine, slot (IP/port) allocation, long-polling, TTL reaping and persistence.
@@ -8,7 +8,7 @@ job/state machine, slot (IP/port) allocation, long-polling, TTL reaping and pers
 API (all /v1 routes need `Authorization: Bearer <token>`):
   GET    /healthz
   GET    /install.sh                      public: client installer (curl -fsSL URL/install.sh | sh)
-  GET    /dl, /dl/<platform>/<bin>[.sha256]  public: prebuilt snark / fcvm-tui (server URL baked in)
+  GET    /dl, /dl/<platform>/<bin>[.sha256]  public: prebuilt snark / snark-tui (server URL baked in)
   GET    /snark[.sha256], /snark.sh[.sha256] public: linux-x86_64 cli binary / legacy bash client
   GET    /v1/images
   GET    /v1/vms
@@ -83,14 +83,14 @@ class Config:
         c = load_conf(path)
         self.path = path
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        self.home = c.get("MICROVM_HOME", here)
+        self.home = c.get("SNARK_HOME", here)
         self.scripts = os.path.join(self.home, "scripts")
-        self.state_dir = c.get("STATE_DIR", "/var/lib/microvm")
+        self.state_dir = c.get("STATE_DIR", "/var/lib/snark")
         self.vms_dir = os.path.join(self.state_dir, "vms")
         self.images_dir = os.path.join(self.state_dir, "images")
         self.listen = c.get("API_LISTEN", "0.0.0.0")
         self.port = int(c.get("API_PORT", "8443"))
-        self.token_file = c.get("TOKEN_FILE", "/etc/microvm/api-token")
+        self.token_file = c.get("TOKEN_FILE", "/etc/snark/api-token")
         self.tls_cert = c.get("TLS_CERT", "")
         self.tls_key = c.get("TLS_KEY", "")
         self.external_host = c.get("EXTERNAL_HOST") or "127.0.0.1"
@@ -258,7 +258,7 @@ class Clients:
     def add(self, name, replace=False):
         if not isinstance(name, str) or not CLIENT_NAME_RE.match(name):
             raise ApiError(400, "client name must match [a-z0-9][a-z0-9._-]{0,31}")
-        token = "fcvmc_" + secrets.token_hex(32)
+        token = "snarkc_" + secrets.token_hex(32)
         h = hashlib.sha256(token.encode()).hexdigest()
         with self.lock:
             c = next((x for x in self.by_id.values() if x["name"] == name), None)
@@ -364,19 +364,19 @@ class Manager:
         if self.cfg.use_jailer:
             try:
                 out = subprocess.run(["systemctl", "list-units", "--plain", "--no-legend", "--no-pager",
-                                      "--state=active,activating,deactivating", "microvm@vm-*.service"],
+                                      "--state=active,activating,deactivating", "snark@vm-*.service"],
                                      capture_output=True, text=True, timeout=20).stdout
             except Exception as e:
                 log(f"alive_set: systemctl failed: {e}")
                 return {vid for vid, v in self.vms.items() if v["status"] == "running"}  # assume unchanged
-            return {m.group(1) for m in re.finditer(r"^microvm@(vm-[0-9a-f]{10})\.service", out, re.M)}
+            return {m.group(1) for m in re.finditer(r"^snark@(vm-[0-9a-f]{10})\.service", out, re.M)}
         with self.lock:
             ids = list(self.vms)
         return {vid for vid in ids if self.pid_alive(vid)}
 
     def pid_alive(self, vid):
         if self.cfg.use_jailer:
-            return subprocess.run(["systemctl", "is-active", "--quiet", f"microvm@{vid}.service"]).returncode == 0
+            return subprocess.run(["systemctl", "is-active", "--quiet", f"snark@{vid}.service"]).returncode == 0
         try:
             with open(os.path.join(self.vm_dir(vid), "firecracker.pid")) as f:
                 pid = int(f.read().strip())
@@ -387,7 +387,7 @@ class Manager:
 
     def kill_fc(self, vid):
         if self.cfg.use_jailer:
-            unit = f"microvm@{vid}.service"
+            unit = f"snark@{vid}.service"
             for cmd in (["systemctl", "kill", "--signal=SIGKILL", unit], ["systemctl", "stop", unit],
                         ["systemctl", "reset-failed", unit]):
                 subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
@@ -411,7 +411,7 @@ class Manager:
     def run_script(self, vm, script):
         d = self.vm_dir(vm["id"])
         logpath = os.path.join(d, "provision.log")
-        env = dict(os.environ, MICROVM_CONF=self.cfg.path)
+        env = dict(os.environ, SNARK_CONF=self.cfg.path)
         with open(logpath, "a") as lf:
             lf.write(f"--- {time.strftime('%Y-%m-%dT%H:%M:%S')} {script}\n")
             lf.flush()
@@ -663,7 +663,7 @@ class Manager:
         if os.path.isdir(d):
             subprocess.run([os.path.join(self.cfg.scripts, "vm-destroy.sh"), d],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           env=dict(os.environ, MICROVM_CONF=self.cfg.path))
+                           env=dict(os.environ, SNARK_CONF=self.cfg.path))
         if os.path.isdir(d):
             subprocess.run(["rm", "-rf", "--one-file-system", d])
         if vm.get("egress"):
@@ -703,9 +703,9 @@ class Manager:
 
     # ---------- egress grants ----------
     # Guests reach the internet freely; private ranges (BLOCK_PRIVATE_NETS) only through per-VM
-    # grants of one destination IP + protocol + port (range). fcvmd writes all grants to
-    # EGRESS_FILE and starts microvm-egress.service, whose root helper (setup/egress-apply.sh)
-    # validates the file and atomically replaces the FCVM-EGRESS chain.
+    # grants of one destination IP + protocol + port (range). snarkd writes all grants to
+    # EGRESS_FILE and starts snark-egress.service, whose root helper (setup/egress-apply.sh)
+    # validates the file and atomically replaces the SNARK-EGRESS chain.
 
     def guest_ip(self, slot):
         return f"{self.cfg.subnet_prefix}.{self.cfg.slot_ip_offset + slot}"
@@ -887,11 +887,11 @@ class Manager:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
-            f.write("# generated by fcvmd: <guest-ip> <proto> <dest-ip> <port>[-<port>]\n" + "".join(lines))
+            f.write("# generated by snarkd: <guest-ip> <proto> <dest-ip> <port>[-<port>]\n" + "".join(lines))
         os.replace(tmp, path)
         self.egress_applied |= slots  # conservative until the apply below succeeds
         if not self.cfg.no_network:
-            r = subprocess.run(["systemctl", "start", "--no-ask-password", "microvm-egress.service"],
+            r = subprocess.run(["systemctl", "start", "--no-ask-password", "snark-egress.service"],
                                capture_output=True, text=True, timeout=60)
             if r.returncode != 0:
                 self.egress_dirty = True
@@ -901,8 +901,8 @@ class Manager:
 
     # ---------- client distribution (public, no secrets) ----------
     PLATFORMS = ("linux-x86_64", "linux-aarch64", "darwin-arm64", "darwin-x86_64")
-    CLIENT_BINS = ("snark", "fcvm-tui")
-    URL_MARK = b"FCVM_URL_SLOT_7f3a9c:"
+    CLIENT_BINS = ("snark", "snark-tui")
+    URL_MARK = b"SNARK_URL_SLOT_7f3a9c:"
     URL_SLOT_LEN = 256
     _dist_cache = {}
 
@@ -915,7 +915,7 @@ class Manager:
     def client_text(self, name):
         """install.sh / snark.sh with this server's URL substituted."""
         with open(os.path.join(self.cfg.home, "client", name), "rb") as f:
-            return f.read().replace(b"__FCVM_DEFAULT_URL__", self.server_url().encode())
+            return f.read().replace(b"__SNARK_DEFAULT_URL__", self.server_url().encode())
 
     def client_binary(self, platform, name):
         """Prebuilt binary with this server's URL written into its URL slot (cached per file mtime).
@@ -999,7 +999,7 @@ class Manager:
 
 def make_handler(mgr, expected_auth, limiter):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "fcvmd/1.0"
+        server_version = "snarkd/1.0"
         protocol_version = "HTTP/1.1"
         timeout = 120
 
@@ -1074,7 +1074,7 @@ def make_handler(mgr, expected_auth, limiter):
             got = self.headers.get("Authorization", "")
             if hmac.compare_digest(got.encode(), expected_auth.encode()):
                 return ADMIN
-            if got[:7].lower() == "bearer " and got[7:].startswith("fcvmc_"):
+            if got[:7].lower() == "bearer " and got[7:].startswith("snarkc_"):
                 c = mgr.clients.lookup(got[7:].strip(), self.client_address[0])
                 if c:
                     return {"role": "client", "client": Clients.public(c)}
@@ -1232,7 +1232,7 @@ def make_handler(mgr, expected_auth, limiter):
 
 
 def main():
-    cfg = Config(os.environ.get("MICROVM_CONF", "/etc/microvm/microvm.conf"))
+    cfg = Config(os.environ.get("SNARK_CONF", "/etc/snark/snark.conf"))
     with open(cfg.token_file) as f:
         token = f.read().strip()
     if len(token) < 32:
@@ -1289,7 +1289,7 @@ def main():
     else:
         log("WARNING: TLS disabled - tokens and private keys travel in cleartext")
     signal.signal(signal.SIGTERM, lambda *a: (log("SIGTERM, exiting (VMs keep running)"), os._exit(0)))
-    log(f"fcvmd listening on {scheme}://{cfg.listen}:{cfg.port} ({len(mgr.images())} images, {cfg.slot_count} slots)")
+    log(f"snarkd listening on {scheme}://{cfg.listen}:{cfg.port} ({len(mgr.images())} images, {cfg.slot_count} slots)")
     srv.serve_forever()
 
 

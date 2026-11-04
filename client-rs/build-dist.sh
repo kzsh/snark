@@ -14,15 +14,15 @@ declare -A PLAT=(
 )
 for t in "${!PLAT[@]}"; do
     echo ">> $t"
-    cargo zigbuild --release --target "$t" -q -p fcvm-cli -p fcvm-tui
+    cargo zigbuild --release --target "$t" -q -p snark-cli -p snark-tui
     mkdir -p "$OUT/${PLAT[$t]}"
-    for b in snark fcvm-tui; do install -m 0755 "target/$t/release/$b" "$OUT/${PLAT[$t]}/$b"; done
+    for b in snark snark-tui; do install -m 0755 "target/$t/release/$b" "$OUT/${PLAT[$t]}/$b"; done
 done
-# server-side monitor for this host's architecture -> ../bin/fcvm-top (installed by setup/install.sh)
+# server-side monitor for this host's architecture -> ../bin/snark-top (installed by setup/install.sh)
 case "$(uname -m)" in x86_64) ST=x86_64-unknown-linux-musl ;; aarch64) ST=aarch64-unknown-linux-musl ;; esac
-echo ">> fcvm-top ($ST)"
-cargo zigbuild --release --target "$ST" -q -p fcvm-top
-mkdir -p ../bin && install -m 0755 "target/$ST/release/fcvm-top" ../bin/fcvm-top
+echo ">> snark-top ($ST)"
+cargo zigbuild --release --target "$ST" -q -p snark-top
+mkdir -p ../bin && install -m 0755 "target/$ST/release/snark-top" ../bin/snark-top
 # licenses shipped next to the binaries
 echo ">> licenses"
 cp ../LICENSE ../NOTICE "$OUT/"
@@ -54,5 +54,5 @@ TXT
 } > "$OUT/THIRD-PARTY-LICENSES"
 grep -q 'musl as a whole is licensed' "$OUT/THIRD-PARTY-LICENSES" || { echo "musl COPYRIGHT missing" >&2; exit 1; }
 
-( cd "$OUT" && find . -type f \( -name 'snark*' -o -name 'fcvm-tui*' \) ! -name '*.sha256' | sort | xargs sha256sum ) > "$OUT/SHA256SUMS"
+( cd "$OUT" && find . -type f \( -name 'snark*' -o -name 'snark-tui*' \) ! -name '*.sha256' | sort | xargs sha256sum ) > "$OUT/SHA256SUMS"
 cat "$OUT/SHA256SUMS"

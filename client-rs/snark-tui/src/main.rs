@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-//! fcvm-tui: live dashboard of fcvmd VMs (jobs) and their states.
+//! snark-tui: live dashboard of snarkd VMs (jobs) and their states.
 
 use clap::Parser;
-use fcvm_core::{
-    cache, human_duration, parse_duration, sanitize_terminal_text, Api, Config, CreateOutcome,
-    CreateRequest, EgressInfo, GrantRequest, Overrides, Vm,
-};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
+use snark_core::{
+    cache, human_duration, parse_duration, sanitize_terminal_text, Api, Config, CreateOutcome,
+    CreateRequest, EgressInfo, GrantRequest, Overrides, Vm,
+};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,18 +22,18 @@ use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
-    name = "fcvm-tui",
+    name = "snark-tui",
     version,
-    about = "Live dashboard for fcvmd microVMs"
+    about = "Live dashboard for snarkd microVMs"
 )]
 struct Cli {
-    /// Server URL [env: FCVM_URL]
+    /// Server URL [env: SNARK_URL]
     #[arg(long)]
     url: Option<String>,
-    /// Extra CA certificate (PEM) [env: FCVM_CACERT]
+    /// Extra CA certificate (PEM) [env: SNARK_CACERT]
     #[arg(long)]
     cacert: Option<PathBuf>,
-    /// Skip TLS verification [env: FCVM_INSECURE=1]
+    /// Skip TLS verification [env: SNARK_INSECURE=1]
     #[arg(long)]
     insecure: bool,
     /// Refresh interval in seconds (1s while any VM is transitioning)
@@ -361,7 +361,7 @@ impl App {
                     match (GrantRequest::parse(spec), ttl, words.next()) {
                         (Ok(mut req), Ok(ttl), None) => {
                             req.ttl_seconds = ttl;
-                            req.note = "fcvm-tui".into();
+                            req.note = "snark-tui".into();
                             p.pending = Some(input.clone());
                             let id = p.id.clone();
                             self.info(format!("allowing {spec}..."));
@@ -919,7 +919,7 @@ fn run(mut terminal: DefaultTerminal, mut app: App, rx: Receiver<Msg>) -> std::i
         if let Some(c) = app.pending_ssh.take() {
             ratatui::restore();
             println!(
-                "connecting to {} ({}:{})... exit the shell to return to fcvm-tui",
+                "connecting to {} ({}:{})... exit the shell to return to snark-tui",
                 c.vm_id, c.host, c.port
             );
             cache::agent_ensure(std::slice::from_ref(&c));
@@ -969,7 +969,7 @@ fn main() {
     let api = match Config::resolve(o).and_then(Api::new) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("fcvm-tui: {e}");
+            eprintln!("snark-tui: {e}");
             std::process::exit(1);
         }
     };
@@ -995,7 +995,7 @@ fn main() {
     let r = run(terminal, app, rx);
     ratatui::restore();
     if let Err(e) = r {
-        eprintln!("fcvm-tui: {e}");
+        eprintln!("snark-tui: {e}");
         std::process::exit(1);
     }
 }

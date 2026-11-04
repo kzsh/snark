@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
-name = "fcvm-core"
-description = "Shared library for the fcvmd microVM API clients (config, HTTP/TLS, types, credential cache)"
+name = "snark-core"
+description = "Shared library for the snarkd microVM API clients (config, HTTP/TLS, types, credential cache)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

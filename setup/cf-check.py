@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Check the Cloudflare token in /etc/microvm/cloudflare.ini (never prints the token).
+"""Check the Cloudflare token in /etc/snark/cloudflare.ini (never prints the token).
 usage: sudo setup/cf-check.py <zone>      e.g. sudo setup/cf-check.py example.com"""
 import json
 import re
@@ -11,7 +11,7 @@ import urllib.request
 if len(sys.argv) != 2:
     sys.exit(__doc__)
 ZONE = sys.argv[1]
-PATH = "/etc/microvm/cloudflare.ini"
+PATH = "/etc/snark/cloudflare.ini"
 
 
 def get(token, url):

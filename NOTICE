@@ -3,7 +3,7 @@ Copyright 2026 kzsh
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-Binary distributions of the fcvm, fcvm-tui and fcvm-top clients statically link
+Binary distributions of the snark, snark-tui and snark-top clients statically link
 third-party components (Rust crates, the Rust standard library and, on Linux,
 musl libc) under their own permissive licenses. Their notices are listed in the
 THIRD-PARTY-LICENSES file shipped with those binaries.

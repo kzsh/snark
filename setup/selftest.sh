@@ -1,11 +1,11 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# End-to-end test against the running fcvmd: create VM (sync), ssh in with strict host key
+# End-to-end test against the running snarkd: create VM (sync), ssh in with strict host key
 # checking, check egress + isolation, test async job flow, delete. No secrets are printed.
-# usage: selftest.sh [token-file]   (default /etc/microvm/api-token; needs read access)
+# usage: selftest.sh [token-file]   (default /etc/snark/api-token; needs read access)
 # no `set -e`: a test run must keep going and report every check; failures are counted explicitly
 set -uo pipefail
-. "${MICROVM_CONF:-/etc/microvm/microvm.conf}"
+. "${SNARK_CONF:-/etc/snark/snark.conf}"
 TOKEN=$(cat "${1:-$TOKEN_FILE}")
 if [ "${TLS_MODE:-selfsigned}" = letsencrypt ]; then
     # verify the real public chain + hostname, but connect locally
@@ -44,7 +44,7 @@ S=(ssh -i "$W/key" -o UserKnownHostsFile="$W/kh" -o StrictHostKeyChecking=yes -o
 
 if [ "${USE_JAILER:-0}" = 1 ]; then
     slot=$(jq -r .vm.slot <<<"$r"); want_uid=$((JAIL_UID_BASE + slot))
-    pid=$(systemctl show -p MainPID --value "microvm@$id.service" 2>/dev/null || echo 0)
+    pid=$(systemctl show -p MainPID --value "snark@$id.service" 2>/dev/null || echo 0)
     if [ "${pid:-0}" -gt 0 ] && [ -r "/proc/$pid/status" ]; then
         puid=$(awk '/^Uid:/{print $2}' "/proc/$pid/status"); proot=$(readlink "/proc/$pid/root")
         pexe=$(readlink "/proc/$pid/exe"); towner=$(cat "/sys/class/net/fctap$slot/owner")
@@ -54,7 +54,7 @@ if [ "${USE_JAILER:-0}" = 1 ]; then
             && ok "jailed: firecracker pid $pid uid $puid, sees only [ $jroot], tap fctap$slot owner $towner, seccomp mode $seccomp" \
             || bad "jail check: uid=$puid (want $want_uid) root=$proot view=[ $jroot] exe=$pexe tap_owner=$towner"
     else
-        bad "jailer mode but microvm@$id.service has no running main pid (as non-root this check needs sudo)"
+        bad "jailer mode but snark@$id.service has no running main pid (as non-root this check needs sudo)"
     fi
 fi
 hk=$(jq -r '.credentials.host_keys|map(split(" ")[0])|join(",")' <<<"$r")
@@ -88,7 +88,7 @@ if [ "${BLOCK_PRIVATE_NETS:-1}" = 1 ]; then
         ok "egress grant $gw:80/tcp created"
         case "$(lanprobe)" in
             rc=0|rc=1) ok "guest reaches $gw:80 with the grant" ;;
-            rc=124) echo "NOTE: no answer from $gw:80 even with the grant (the router may drop silently); rules: $(iptables -S FCVM-EGRESS | grep -c ACCEPT) grant(s) in FCVM-EGRESS" ;;
+            rc=124) echo "NOTE: no answer from $gw:80 even with the grant (the router may drop silently); rules: $(iptables -S SNARK-EGRESS | grep -c ACCEPT) grant(s) in SNARK-EGRESS" ;;
             *) bad "LAN probe with grant inconclusive" ;;
         esac
         "${C[@]}" -X DELETE "$U/v1/vms/$id/egress" >/dev/null
@@ -116,7 +116,7 @@ for c in selftest-a selftest-b; do "${C[@]}" -X DELETE "$U/v1/clients/$c?delete_
 TA=$("${C[@]}" -d '{"name":"selftest-a"}' "$U/v1/clients" | jq -r .token)
 TB=$("${C[@]}" -d '{"name":"selftest-b"}' "$U/v1/clients" | jq -r .token)
 CA=(curl -sS "${TLSOPT[@]}" -H "Authorization: Bearer $TA"); CB=(curl -sS "${TLSOPT[@]}" -H "Authorization: Bearer $TB")
-if [[ "$TA" == fcvmc_* && "$TB" == fcvmc_* ]]; then
+if [[ "$TA" == snarkc_* && "$TB" == snarkc_* ]]; then
     ok "registered clients selftest-a and selftest-b"
     "${C[@]}" -d '{"client":"selftest-a"}' "$U/v1/vms/$id2/owner" >/dev/null
     [ "$("${CA[@]}" "$U/v1/vms" | jq -r '[.vms[].id] | join(" ")')" = "$id2" ] && ok "client A lists only its VM" || bad "client A list"
@@ -139,11 +139,11 @@ for v in "$id" "$id2"; do "${C[@]}" -X DELETE "$U/v1/vms/$v" >/dev/null 2>&1; do
 
 # Rust client, as served to clients (server URL baked in), against a real VM
 case "$(uname -m)" in x86_64) PLAT=linux-x86_64 ;; aarch64) PLAT=linux-aarch64 ;; *) PLAT= ;; esac
-if [ -n "$PLAT" ] && [ -x "/opt/microvm/client/dist/$PLAT/snark" ]; then
+if [ -n "$PLAT" ] && [ -x "/opt/snark/client/dist/$PLAT/snark" ]; then
     RC="$W/rc"; mkdir -p "$RC/bin"
     if curl -fsS "${TLSOPT[@]}" "$U/dl/$PLAT/snark" -o "$RC/bin/snark" && chmod +x "$RC/bin/snark"; then
-        FC=(env -u FCVM_URL XDG_CONFIG_HOME="$RC/cfg" XDG_DATA_HOME="$RC/data" FCVM_TOKEN="$TOKEN" "$RC/bin/snark")
-        [ "${TLS_MODE:-selfsigned}" = selfsigned ] && FC=(env FCVM_CACERT="$TLS_CERT" "${FC[@]}")
+        FC=(env -u SNARK_URL XDG_CONFIG_HOME="$RC/cfg" XDG_DATA_HOME="$RC/data" SNARK_TOKEN="$TOKEN" "$RC/bin/snark")
+        [ "${TLS_MODE:-selfsigned}" = selfsigned ] && FC=(env SNARK_CACERT="$TLS_CERT" "${FC[@]}")
         burl=$("${FC[@]}" config --json 2>/dev/null | jq -r .embedded_url)
         [ "$burl" = "$(jq -nr --arg h "$EXTERNAL_HOST" --arg p "$API_PORT" '"https://\($h):\($p)"')" ] && ok "rust client: server URL baked in ($burl)" || bad "rust client embedded url: $burl"
         rid=$("${FC[@]}" --json create --name selftest-rust --vcpus 1 --mem 512 2>&1 | jq -r '.vm.id // empty')

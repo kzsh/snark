@@ -29,7 +29,7 @@ else
 fi
 
 deadline=$((SECONDS + BOOT_TIMEOUT))
-until grep -q '^FCVM-READY' "$VM_DIR/console.log" 2>/dev/null; do
+until grep -q '^SNARK-READY' "$VM_DIR/console.log" 2>/dev/null; do
     if ! vm_running; then
         tail -n 40 "$VM_DIR/console.log" >&2 || true
         die "firecracker exited during boot"
@@ -41,7 +41,7 @@ until grep -q '^FCVM-READY' "$VM_DIR/console.log" 2>/dev/null; do
     fi
     sleep 0.2
 done
-grep '^FCVM-HOSTKEY ' "$VM_DIR/console.log" | sed 's/^FCVM-HOSTKEY //; s/\r$//' | awk '{print $1, $2}' > "$VM_DIR/hostkeys.pub"
+grep '^SNARK-HOSTKEY ' "$VM_DIR/console.log" | sed 's/^SNARK-HOSTKEY //; s/\r$//' | awk '{print $1, $2}' > "$VM_DIR/hostkeys.pub"
 log "guest reported ready ($(wc -l < "$VM_DIR/hostkeys.pub") host keys)"
 
 if [ -n "${SLOT:-}" ]; then

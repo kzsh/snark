@@ -3,17 +3,17 @@
 # Build a Firecracker-ready Debian image without root:
 #   - Firecracker CI guest kernel (vmlinux)
 #   - root partition extracted from the official Debian genericcloud image,
-#     customised offline with debugfs (fstab, cloud-init disabled, fcvm guest units).
+#     customised offline with debugfs (fstab, cloud-init disabled, snark guest units).
 #
 # usage: build-image.sh <debian-13|debian-12> [output-dir]
 set -euo pipefail
 
-CONF=${MICROVM_CONF:-/etc/microvm/microvm.conf}
+CONF=${SNARK_CONF:-/etc/snark/snark.conf}
 [ -f "$CONF" ] && . "$CONF"
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-MICROVM_HOME=${MICROVM_HOME:-$HERE}
-[ -d "$MICROVM_HOME/guest" ] || MICROVM_HOME=$HERE
-STATE_DIR=${STATE_DIR:-/var/lib/microvm}
+SNARK_HOME=${SNARK_HOME:-$HERE}
+[ -d "$SNARK_HOME/guest" ] || SNARK_HOME=$HERE
+STATE_DIR=${STATE_DIR:-/var/lib/snark}
 
 NAME=${1:?usage: build-image.sh <debian-13|debian-12> [outdir]}
 OUT=${2:-$STATE_DIR/images/$NAME}
@@ -51,30 +51,30 @@ cat > "$WORK/fstab" <<'EOF'
 /dev/vda / ext4 rw,discard,errors=remount-ro,x-systemd.growfs 0 1
 EOF
 : > "$WORK/empty"
-echo "$NAME" > "$WORK/fcvm-image"
+echo "$NAME" > "$WORK/snark-image"
 
 E=/etc/systemd/system
 cat > "$WORK/cmds" <<EOF
 rm /etc/fstab
 write $WORK/fstab /etc/fstab
 write $WORK/empty /etc/cloud/cloud-init.disabled
-write $WORK/fcvm-image /etc/fcvm-image
-write $MICROVM_HOME/guest/fcvm-init.sh /usr/local/sbin/fcvm-init
-write $MICROVM_HOME/guest/fcvm-init.service $E/fcvm-init.service
-write $MICROVM_HOME/guest/fcvm-ready.service $E/fcvm-ready.service
-write $MICROVM_HOME/guest/sshd-fcvm.conf /etc/ssh/sshd_config.d/10-fcvm.conf
+write $WORK/snark-image /etc/snark-image
+write $SNARK_HOME/guest/snark-init.sh /usr/local/sbin/snark-init
+write $SNARK_HOME/guest/snark-init.service $E/snark-init.service
+write $SNARK_HOME/guest/snark-ready.service $E/snark-ready.service
+write $SNARK_HOME/guest/sshd-snark.conf /etc/ssh/sshd_config.d/10-snark.conf
 mkdir $E/sysinit.target.wants
-symlink $E/sysinit.target.wants/fcvm-init.service $E/fcvm-init.service
-symlink $E/multi-user.target.wants/fcvm-ready.service $E/fcvm-ready.service
+symlink $E/sysinit.target.wants/snark-init.service $E/snark-init.service
+symlink $E/multi-user.target.wants/snark-ready.service $E/snark-ready.service
 symlink $E/systemd-networkd-wait-online.service /dev/null
 symlink $E/grub-common.service /dev/null
 symlink $E/e2scrub_reap.service /dev/null
 EOF
 # ownership/modes (debugfs creates files as uid 0 but with the source file's mode)
-for f in /etc/fstab /etc/cloud/cloud-init.disabled /etc/fcvm-image $E/fcvm-init.service $E/fcvm-ready.service /etc/ssh/sshd_config.d/10-fcvm.conf; do
+for f in /etc/fstab /etc/cloud/cloud-init.disabled /etc/snark-image $E/snark-init.service $E/snark-ready.service /etc/ssh/sshd_config.d/10-snark.conf; do
     printf 'sif %s mode 0100644\nsif %s uid 0\nsif %s gid 0\n' "$f" "$f" "$f" >> "$WORK/cmds"
 done
-printf 'sif %s mode 0100755\nsif %s uid 0\nsif %s gid 0\n' /usr/local/sbin/fcvm-init /usr/local/sbin/fcvm-init /usr/local/sbin/fcvm-init >> "$WORK/cmds"
+printf 'sif %s mode 0100755\nsif %s uid 0\nsif %s gid 0\n' /usr/local/sbin/snark-init /usr/local/sbin/snark-init /usr/local/sbin/snark-init >> "$WORK/cmds"
 printf 'sif %s mode 040755\n' $E/sysinit.target.wants >> "$WORK/cmds"
 
 debugfs -w -f "$WORK/cmds" "$WORK/rootfs.ext4" >"$WORK/debugfs.log" 2>&1 || { cat "$WORK/debugfs.log"; exit 1; }

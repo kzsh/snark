@@ -281,48 +281,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fcvm-cli"
-version = "0.2.0"
-dependencies = [
- "clap",
- "clap_complete",
- "fcvm-core",
- "serde_json",
-]
-
-[[package]]
-name = "fcvm-core"
-version = "0.2.0"
-dependencies = [
- "rustls",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "ureq",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "fcvm-top"
-version = "0.2.0"
-dependencies = [
- "clap",
- "fcvm-core",
- "libc",
- "ratatui",
- "serde_json",
-]
-
-[[package]]
-name = "fcvm-tui"
-version = "0.2.0"
-dependencies = [
- "clap",
- "fcvm-core",
- "ratatui",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -898,6 +856,48 @@ name = "smallvec"
 version = "1.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
+
+[[package]]
+name = "snark-cli"
+version = "0.2.0"
+dependencies = [
+ "clap",
+ "clap_complete",
+ "serde_json",
+ "snark-core",
+]
+
+[[package]]
+name = "snark-core"
+version = "0.2.0"
+dependencies = [
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "ureq",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "snark-top"
+version = "0.2.0"
+dependencies = [
+ "clap",
+ "libc",
+ "ratatui",
+ "serde_json",
+ "snark-core",
+]
+
+[[package]]
+name = "snark-tui"
+version = "0.2.0"
+dependencies = [
+ "clap",
+ "ratatui",
+ "snark-core",
+]
 
 [[package]]
 name = "stable_deref_trait"

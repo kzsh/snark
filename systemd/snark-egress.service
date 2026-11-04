@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Applies per-VM egress grants (written by snarkd) to the SNARK-EGRESS firewall chain.
+# Started on demand by snarkd (allowed by the polkit rule); also applied by net-up.sh.
+[Unit]
+Description=snark: apply per-VM egress grants
+After=snark-net.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/snark/setup/egress-apply.sh
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full

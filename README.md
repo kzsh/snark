@@ -35,20 +35,20 @@ runtime or a general-purpose VM manager.
 ## How it works
 
 ```
-client ── HTTPS + bearer token ──▶ fcvmd  (Python, unprivileged user "microvm")
+client ── HTTPS + bearer token ──▶ snarkd  (Python, unprivileged user "snark")
                                      │  runs scripts/vm-{create,start,stop,destroy}.sh
-                                     │  systemctl start microvm@<id>   (allowed by a polkit rule)
+                                     │  systemctl start snark@<id>   (allowed by a polkit rule)
                                      ▼
-               systemd unit microvm@<id> ─▶ jailer (root) ─▶ firecracker (uid 900000+slot, chroot, seccomp)
+               systemd unit snark@<id> ─▶ jailer (root) ─▶ firecracker (uid 900000+slot, chroot, seccomp)
                                      │  tap fctapN, owned by that uid, on bridge fcbr0, NAT to the internet
 host:22000+N ── DNAT ──▶ 172.30.0.(10+N):22
 ```
 
-- **fcvmd** (`service/fcvmd.py`) is the API daemon. It uses only the Python standard library and
+- **snarkd** (`service/snarkd.py`) is the API daemon. It uses only the Python standard library and
   runs as an unprivileged user. Each VM is a job with a persisted state machine; clients either wait
   on the create request or poll/long-poll its status. The daemon does no VM work itself: it calls
   the shell scripts in `scripts/`.
-- **Each VM** runs inside the Firecracker jailer, in its own systemd unit `microvm@<id>.service`.
+- **Each VM** runs inside the Firecracker jailer, in its own systemd unit `snark@<id>.service`.
   A polkit rule lets the daemon's user start and stop only those units. The jailer chroots
   Firecracker, puts it in a private mount namespace and drops it to a uid derived from the VM's slot.
 - **Networking** is set up once at boot by root (`setup/net-up.sh`): a bridge, a fixed pool of tap
@@ -69,13 +69,13 @@ Default paths on the host:
 
 | path | contents |
 |---|---|
-| `/opt/microvm` | code (scripts, daemon, Firecracker binaries, client binaries) |
-| `/etc/microvm/microvm.conf` | configuration |
-| `/etc/microvm/api-token` | API token (root:microvm 0640) |
-| `/etc/microvm/tls/` | TLS certificate and key |
-| `/var/lib/microvm/images/` | base images (kernel + root filesystem) |
-| `/var/lib/microvm/vms/<id>/` | per-VM state, SSH keypair, logs |
-| `/var/lib/microvm/jail/firecracker/<id>/root/` | per-VM chroot: disk, kernel, Firecracker config |
+| `/opt/snark` | code (scripts, daemon, Firecracker binaries, client binaries) |
+| `/etc/snark/snark.conf` | configuration |
+| `/etc/snark/api-token` | API token (root:snark 0640) |
+| `/etc/snark/tls/` | TLS certificate and key |
+| `/var/lib/snark/images/` | base images (kernel + root filesystem) |
+| `/var/lib/snark/vms/<id>/` | per-VM state, SSH keypair, logs |
+| `/var/lib/snark/jail/firecracker/<id>/root/` | per-VM chroot: disk, kernel, Firecracker config |
 
 ## Status and limitations
 
@@ -87,7 +87,7 @@ Default paths on the host:
   are intended for Firecracker's own testing and may move or disappear; neither the kernel nor the
   Debian image download is currently checksum-verified.
 - Client computers are isolated from each other's VMs, but there are no per-client quotas: one
-  client can use all slots and the whole memory budget. There is no audit log beyond fcvmd's journal.
+  client can use all slots and the whole memory budget. There is no audit log beyond snarkd's journal.
 - Private keys of VMs stay on the host and can be fetched again until the VM is deleted.
 - The API server is Python's `http.server` with TLS, authentication and rate limits. It has been
   used on a LAN; for exposure to the internet a reverse proxy in front of it is advisable.
@@ -118,21 +118,21 @@ Clients only need network access to the API port and to the SSH port range.
 git clone <this repository> snark
 cd snark
 sudo ./setup/install.sh
-sudo cat /etc/microvm/api-token
+sudo cat /etc/snark/api-token
 ```
 
 The installer:
 
-1. creates the system user `microvm` (member of `kvm`);
-2. installs the code to `/opt/microvm`, plus Firecracker and the jailer: from `bin/` in the checkout
+1. creates the system user `snark` (member of `kvm`);
+2. installs the code to `/opt/snark`, plus Firecracker and the jailer: from `bin/` in the checkout
    if present, otherwise downloaded from the Firecracker release (checksums are verified);
-3. creates `/etc/microvm/microvm.conf` from `config/microvm.conf` if it does not exist, setting
+3. creates `/etc/snark/snark.conf` from `config/snark.conf` if it does not exist, setting
    `EXTERNAL_HOST` to the address of the default-route interface. On later runs it keeps the file and
    only appends settings that are new;
 4. generates the API token (`openssl rand -hex 32`) and a self-signed TLS certificate if none exist;
-5. builds the Debian image as the `microvm` user (downloads about 3 GB), unless a prebuilt image is
+5. builds the Debian image as the `snark` user (downloads about 3 GB), unless a prebuilt image is
    present in `build/images/`;
-6. installs and starts `microvm-net.service` and `fcvmd.service`, the `microvm@.service` template and
+6. installs and starts `snark-net.service` and `snarkd.service`, the `snark@.service` template and
    the polkit rule; opens the API port and SSH port range in ufw if ufw is active;
 7. runs `setup/selftest.sh`, which creates VMs, connects to them, checks isolation and the jail, and
    deletes them again.
@@ -143,7 +143,7 @@ interrupts new connections to VMs.
 
 ## Configuration
 
-Everything is in `/etc/microvm/microvm.conf` (shell syntax, read by the scripts and the daemon).
+Everything is in `/etc/snark/snark.conf` (shell syntax, read by the scripts and the daemon).
 The file in `config/` documents every setting. The ones most likely to need changing:
 
 | setting | default | meaning |
@@ -162,16 +162,16 @@ The file in `config/` documents every setting. The ones most likely to need chan
 | `MAX_TOTAL_MEM_MIB` | `30720` | sum of memory across all VMs (`0` = unlimited) |
 | `DEFAULT_TTL_SECONDS` / `MAX_TTL_SECONDS` | `0` / `0` | automatic deletion (`0` = never / no cap) |
 | `USE_JAILER` | `1` | run Firecracker in the jailer (change only while no VMs exist) |
-| `AUTOSTART` | `1` | restart VMs that should be running when fcvmd starts |
+| `AUTOSTART` | `1` | restart VMs that should be running when snarkd starts |
 | `TLS_MODE` | `selfsigned` | `selfsigned` or `letsencrypt`, see [TLS](#tls) |
 
-After editing, restart the daemon (`sudo systemctl restart fcvmd`) or, for network settings,
+After editing, restart the daemon (`sudo systemctl restart snarkd`) or, for network settings,
 re-run the installer.
 
 To rotate the admin token (client tokens are not affected):
 
 ```sh
-openssl rand -hex 32 | sudo tee /etc/microvm/api-token >/dev/null && sudo systemctl restart fcvmd
+openssl rand -hex 32 | sudo tee /etc/snark/api-token >/dev/null && sudo systemctl restart snarkd
 ```
 
 ## TLS
@@ -180,7 +180,7 @@ The API only listens on HTTPS (TLS 1.2 minimum; in practice TLS 1.3 with X25519)
 ECDSA P-384.
 
 **Self-signed** (`TLS_MODE=selfsigned`, the default): the installer creates a certificate for the
-host's names and addresses. Clients need `/etc/microvm/tls/cert.pem` (`curl --cacert`,
+host's names and addresses. Clients need `/etc/snark/tls/cert.pem` (`curl --cacert`,
 `snark --cacert`, or add it to their trust store).
 
 **Let's Encrypt** (`TLS_MODE=letsencrypt`): requires a domain whose DNS is hosted on Cloudflare.
@@ -192,10 +192,10 @@ and the name may point at a private address.
    IPv6). `setup/cf-check.py <zone>` checks a token.
 2. Store it:
    ```sh
-   sudo install -m 600 /dev/null /etc/microvm/cloudflare.ini
-   sudoedit /etc/microvm/cloudflare.ini    # dns_cloudflare_api_token = <token>
+   sudo install -m 600 /dev/null /etc/snark/cloudflare.ini
+   sudoedit /etc/snark/cloudflare.ini    # dns_cloudflare_api_token = <token>
    ```
-3. Set in `/etc/microvm/microvm.conf`:
+3. Set in `/etc/snark/snark.conf`:
    ```sh
    TLS_MODE=letsencrypt
    ACME_DOMAIN=vm.example.com
@@ -205,8 +205,8 @@ and the name may point at a private address.
    ```
 4. Re-run `sudo ./setup/install.sh`.
 
-certbot's timer renews the certificate; a deploy hook copies it to `/etc/microvm/tls/` and reloads
-fcvmd without restarting it. Note that the record and the certificate name are public (DNS and
+certbot's timer renews the certificate; a deploy hook copies it to `/etc/snark/tls/` and reloads
+snarkd without restarting it. Note that the record and the certificate name are public (DNS and
 Certificate Transparency logs).
 
 ## HTTP API
@@ -311,12 +311,12 @@ The `client-rs/` directory is a Cargo workspace:
 
 | crate | binary | description |
 |---|---|---|
-| `fcvm-core` | library | configuration lookup, HTTPS client (rustls with built-in Mozilla roots), API types, local credential cache, `ssh_config` generation |
-| `fcvm-cli` | `snark` | command-line client |
-| `fcvm-tui` | `fcvm-tui` | terminal UI that lists VMs and their states, refreshing every 2 s (every 1 s while a VM is changing state) |
-| `fcvm-top` | `fcvm-top` | host monitor, runs on the server; see [Monitoring](#monitoring) |
+| `snark-core` | library | configuration lookup, HTTPS client (rustls with built-in Mozilla roots), API types, local credential cache, `ssh_config` generation |
+| `snark-cli` | `snark` | command-line client |
+| `snark-tui` | `snark-tui` | terminal UI that lists VMs and their states, refreshing every 2 s (every 1 s while a VM is changing state) |
+| `snark-top` | `snark-top` | host monitor, runs on the server; see [Monitoring](#monitoring) |
 
-The server publishes prebuilt `snark` and `fcvm-tui` binaries (static Linux x86_64 and aarch64,
+The server publishes prebuilt `snark` and `snark-tui` binaries (static Linux x86_64 and aarch64,
 macOS arm64 and x86_64) without authentication, together with an installer:
 
 ```sh
@@ -325,9 +325,9 @@ snark login                                             # paste a token; see bel
 ```
 
 Binaries downloaded from a server have that server's URL written into them (macOS arm64 binaries
-are code-signed and left unmodified; the installer writes the URL to `~/.config/fcvm/url` instead),
-so no further configuration is needed. The URL can be overridden with `--url` or `FCVM_URL`; for a self-signed
-server use `--cacert` / `FCVM_CACERT`.
+are code-signed and left unmodified; the installer writes the URL to `~/.config/snark/url` instead),
+so no further configuration is needed. The URL can be overridden with `--url` or `SNARK_URL`; for a self-signed
+server use `--cacert` / `SNARK_CACERT`.
 
 `snark` commands:
 
@@ -358,11 +358,11 @@ snark images | config
 `<vm>` is an ID or a unique name. Every command accepts `--json`.
 
 **SSH, scp and rsync.** snark keeps its SSH state apart from `~/.ssh`, in
-`~/.local/share/fcvm/ssh/` (0700): each VM's key pair and host key in `<vm-id>/`, a generated
+`~/.local/share/snark/ssh/` (0700): each VM's key pair and host key in `<vm-id>/`, a generated
 `config` with a `Host` entry per VM (its id, and its name if unique and without dots), and the
 socket of snark's own ssh-agent, which holds only VM keys. `snark ssh`, `snark scp` and `snark rsync`
 fetch missing credentials, start that agent if needed, and run the real `ssh`, `scp` or `rsync`
-with `-F ~/.local/share/fcvm/ssh/config` (rsync: `-e "ssh -F …"`). All other arguments are passed
+with `-F ~/.local/share/snark/ssh/config` (rsync: `-e "ssh -F …"`). All other arguments are passed
 through unchanged; in `scp`/`rsync` arguments, `VM:path` and `user@VM:path` refer to VMs by name or
 id. Because of `-F`, neither `~/.ssh/config`, `~/.ssh/known_hosts`, the system ssh config nor your own
 agent or keys are involved, and host keys are checked strictly against the ones the server reported.
@@ -378,19 +378,19 @@ snark rsync -a web:project/out/ ./out/    # and back
 
 rsync must be installed in the VM (`snark ssh web sudo apt-get install -y rsync`); scp needs nothing
 extra. For other tools, `eval "$(snark agent env)"` points `SSH_AUTH_SOCK` at snark's agent in the
-current shell, and `Include "~/.local/share/fcvm/ssh/config"` in `~/.ssh/config` makes plain
-`ssh <vm>` work. Credentials cached by older versions in `~/.local/share/fcvm/vms/` are moved
+current shell, and `Include "~/.local/share/snark/ssh/config"` in `~/.ssh/config` makes plain
+`ssh <vm>` work. Credentials cached by older versions in `~/.local/share/snark/vms/` are moved
 automatically.
 
 By default `snark` starts the agent on first use and it runs until `snark agent stop` or logout of the
 machine. On Linux, `snark agent install` runs it instead as the systemd user service
-`fcvm-agent.service` (`~/.config/systemd/user/`), started with your session and restarted if it
+`snark-agent.service` (`~/.config/systemd/user/`), started with your session and restarted if it
 dies; it loads all saved VM keys when it starts. `snark agent start`/`stop` then start and stop that
 service, and `snark agent uninstall` removes it. The unit refers to the `snark` binary by its current
 path, so run `snark agent install` again if the binary moves. macOS has no systemd; there the agent
 is started on demand.
 
-`fcvm-tui` keys: arrows or `j`/`k` select, `c` create, `s` start/stop, `d` delete, `a` LAN access
+`snark-tui` keys: arrows or `j`/`k` select, `c` create, `s` start/stop, `d` delete, `a` LAN access
 (list, add and revoke grants), `l` console,
 `Enter` SSH into the selected VM (the TUI resumes afterwards), `r` refresh, `?` help, `q` quit.
 
@@ -398,20 +398,20 @@ is started on demand.
 without a prebuilt binary.
 
 Other public download endpoints: `GET /dl` (platforms and checksums),
-`GET /dl/<platform>/<snark|fcvm-tui>[.sha256]`, and `GET /snark` (the Linux x86_64 CLI).
+`GET /dl/<platform>/<snark|snark-tui>[.sha256]`, and `GET /snark` (the Linux x86_64 CLI).
 
 ## Client computers and tokens
 
 Several computers can share one server without seeing or changing each other's VMs. Each client
-computer has its own token; the token in `/etc/microvm/api-token` is the **admin** token.
+computer has its own token; the token in `/etc/snark/api-token` is the **admin** token.
 
-- A **client token** (`fcvmc_…`) sees only the VMs created with it: listing, status, credentials,
+- A **client token** (`snarkc_…`) sees only the VMs created with it: listing, status, credentials,
   console, start/stop, delete and LAN grants. Other clients' VMs answer `404`.
 - The **admin token** sees every VM, with its owner, and manages clients and ownership. VMs created
   with the admin token are owned by the admin.
 
 Registering a computer: run `snark login` on it and paste the admin token. The client registers
-itself under its hostname (or `--name`), stores only its own token in `~/.config/fcvm/token`, and
+itself under its hostname (or `--name`), stores only its own token in `~/.config/snark/token`, and
 discards the admin token. If VMs owned by the admin exist, it offers to take them over (`--adopt`
 does so without asking). Logging in again under a name that exists requires `--replace`, which
 issues a new token and invalidates the old one; the VMs stay with the client.
@@ -428,26 +428,26 @@ snark whoami
 ```
 
 On a computer logged in as a client, these commands ask for the admin token (or read
-`FCVM_ADMIN_TOKEN`). `snark login --admin` stores the admin token itself, for an administrator's
+`SNARK_ADMIN_TOKEN`). `snark login --admin` stores the admin token itself, for an administrator's
 machine.
 
-fcvmd keeps clients in `/var/lib/microvm/clients.json` (0600) with only a SHA-256 hash of each
-token. `fcvm-top` on the server shows each VM's owner. The bash client `client/snark.sh` works with
+snarkd keeps clients in `/var/lib/snark/clients.json` (0600) with only a SHA-256 hash of each
+token. `snark-top` on the server shows each VM's owner. The bash client `client/snark.sh` works with
 either kind of token but cannot register clients.
 
 ## Monitoring
 
-`sudo fcvm-top` shows the state of the host in a terminal UI. It reads `/proc`, `/sys`, systemd,
-the journal and the state directory directly, so it also works while fcvmd is not running.
+`sudo snark-top` shows the state of the host in a terminal UI. It reads `/proc`, `/sys`, systemd,
+the journal and the state directory directly, so it also works while snarkd is not running.
 
 - host: CPU (total, per core, history), memory and the memory committed to VMs, swap, load, disk
   usage of the state directory, network throughput of the uplink and the bridge
-- services: state of `fcvmd`, `microvm-net` and `certbot.timer`, API response time, certificate
+- services: state of `snarkd`, `snark-net` and `certbot.timer`, API response time, certificate
   expiry, slots and memory budget in use, failed authentications and `429` responses in the last hour
 - per VM: state, slot, port, Firecracker PID and uid, CPU, resident memory, allocated and used disk,
   network rates from its tap device, established SSH connections (when the kernel exposes the
   conntrack table), LAN grants, uptime, TTL; Firecracker processes without a VM record are listed as `orphan`
-- the selected VM's details or live serial console (`Tab`), and the fcvmd and VM unit journal (`a`
+- the selected VM's details or live serial console (`Tab`), and the snarkd and VM unit journal (`a`
   shows HTTP access lines)
 - `s` stop/start, `R` restart, `d` delete (via the API, using the server's token)
 
@@ -464,8 +464,8 @@ the journal and the state directory directly, so it also works while fcvmd is no
 Images can be rebuilt or added while VMs are running; existing VMs keep their own disks:
 
 ```sh
-sudo -u microvm env TMPDIR=/var/lib/microvm/tmp /opt/microvm/scripts/build-image.sh debian-13
-sudo -u microvm env TMPDIR=/var/lib/microvm/tmp /opt/microvm/scripts/build-image.sh debian-12
+sudo -u snark env TMPDIR=/var/lib/snark/tmp /opt/snark/scripts/build-image.sh debian-13
+sudo -u snark env TMPDIR=/var/lib/snark/tmp /opt/snark/scripts/build-image.sh debian-12
 ```
 
 ## LAN access
@@ -481,7 +481,7 @@ snark grants web
 snark revoke web 192.168.1.20:445       # or a grant id, or --all
 ```
 
-`snark allow <vm>` without targets lists the current grants and prompts for new ones; in `fcvm-tui`,
+`snark allow <vm>` without targets lists the current grants and prompts for new ones; in `snark-tui`,
 `a` opens the same view for the selected VM.
 
 - Destinations must lie in `EGRESS_GRANT_NETS`, by default the subnets of the host's default-route
@@ -489,15 +489,15 @@ snark revoke web 192.168.1.20:445       # or a grant id, or --all
 - Grants take effect immediately and are checked on every packet the guest sends, so revoking one
   (or its TTL expiring) also cuts connections that are already open.
 - Grants are kept while the VM is stopped and removed when it is deleted. They survive restarts of
-  fcvmd and of the host.
+  snarkd and of the host.
 - Guest traffic is NATed: LAN machines see connections from the host's address. A service that
   trusts clients by IP will trust the VM like the host itself.
 - Broadcast and multicast (mDNS, SSDP, NetBIOS discovery) do not reach guests; address peers by IP
   or by names resolvable through `GUEST_DNS`.
 
-fcvmd, which is unprivileged, writes all grants to `/var/lib/microvm/egress/rules` and starts
-`microvm-egress.service` (allowed by the polkit rule). That unit runs `setup/egress-apply.sh` as
-root, which validates the file and atomically replaces the `FCVM-EGRESS` firewall chain; an invalid
+snarkd, which is unprivileged, writes all grants to `/var/lib/snark/egress/rules` and starts
+`snark-egress.service` (allowed by the polkit rule). That unit runs `setup/egress-apply.sh` as
+root, which validates the file and atomically replaces the `SNARK-EGRESS` firewall chain; an invalid
 file revokes all grants.
 
 ## Security model
@@ -506,11 +506,11 @@ The threat model is: the holder of the admin token is trusted with everything; a
 is trusted with that client's VMs only; users of a VM have root inside that VM and are not trusted
 beyond it.
 
-- **Host processes.** fcvmd and the scripts run as the unprivileged user `microvm`. The only root
+- **Host processes.** snarkd and the scripts run as the unprivileged user `snark`. The only root
   components are the network setup at boot, the per-VM jailer units and their helper scripts
   (`setup/jail-*.sh`), which validate the VM ID and treat everything under the state directory as
-  untrusted input. The polkit rule allows the `microvm` user to start, stop and kill only units named
-  `microvm@vm-<10 hex digits>.service`, and to start `microvm-egress.service`.
+  untrusted input. The polkit rule allows the `snark` user to start, stop and kill only units named
+  `snark@vm-<10 hex digits>.service`, and to start `snark-egress.service`.
 - **VM isolation.** Each Firecracker process runs with its own uid and gid, in a chroot containing
   only that VM's disk, kernel and configuration plus `/dev/kvm` and `/dev/net/tun`, in a private mount
   namespace, with Firecracker's seccomp filters. Its tap device can only be opened by its uid. The
@@ -524,9 +524,9 @@ beyond it.
 - **Keys.** All keys are elliptic-curve: per-VM client keys and guest host keys are Ed25519, the TLS
   key is ECDSA P-384. Guest sshd accepts only Ed25519 public keys, uses Curve25519 key exchange
   (preferring the `mlkem768x25519` and `sntrup761x25519` hybrids) and AEAD ciphers.
-- **Secrets on the host.** The admin token is in `/etc/microvm/api-token` (root:microvm 0640);
-  client tokens are stored only as SHA-256 hashes in `/var/lib/microvm/clients.json` (0600). VM
-  private keys are in `/var/lib/microvm/vms/<id>/` (directory 0700, key 0600) until the VM is deleted.
+- **Secrets on the host.** The admin token is in `/etc/snark/api-token` (root:snark 0640);
+  client tokens are stored only as SHA-256 hashes in `/var/lib/snark/clients.json` (0600). VM
+  private keys are in `/var/lib/snark/vms/<id>/` (directory 0700, key 0600) until the VM is deleted.
   The Cloudflare token, if used, is root-only.
 - **API.** The admin token is compared in constant time, client tokens are looked up by their
   SHA-256 hash; failed attempts are delayed and rate-limited per client IP. Client tokens carry no
@@ -553,10 +553,10 @@ each command through a separate `ssh host command`.
 
 ## Operations
 
-- **Logs**: `journalctl -u fcvmd`, `journalctl -u 'microvm@*'`; per VM in
-  `/var/lib/microvm/vms/<id>/provision.log` and `console.log`.
-- **Running VMs**: `systemctl list-units 'microvm@*'`, `sudo fcvm-top`, or `snark ls`.
-- **Restarts**: restarting fcvmd does not affect running VMs. Stopping a `microvm@<id>` unit shuts
+- **Logs**: `journalctl -u snarkd`, `journalctl -u 'snark@*'`; per VM in
+  `/var/lib/snark/vms/<id>/provision.log` and `console.log`.
+- **Running VMs**: `systemctl list-units 'snark@*'`, `sudo snark-top`, or `snark ls`.
+- **Restarts**: restarting snarkd does not affect running VMs. Stopping a `snark@<id>` unit shuts
   the guest down (Ctrl-Alt-Del, then a kill after `STOP_GRACE_SECONDS`); this also happens on host
   shutdown.
 - **Reaching VMs from elsewhere**: clients connect to `EXTERNAL_HOST` on the API port and on ports
@@ -566,16 +566,16 @@ each command through a separate `ssh host command`.
   and coexist with both.
 - **Uninstall**:
   ```sh
-  sudo systemctl stop 'microvm@*'
-  sudo systemctl disable --now fcvmd microvm-net
-  sudo /opt/microvm/setup/net-down.sh
-  sudo rm -f /etc/systemd/system/{fcvmd,microvm-net,microvm-egress,microvm@}.service \
-             /etc/polkit-1/rules.d/50-microvm.rules /usr/local/bin/fcvm-top
+  sudo systemctl stop 'snark@*'
+  sudo systemctl disable --now snarkd snark-net
+  sudo /opt/snark/setup/net-down.sh
+  sudo rm -f /etc/systemd/system/{snarkd,snark-net,snark-egress,snark@}.service \
+             /etc/polkit-1/rules.d/50-snark.rules /usr/local/bin/snark-top
   sudo systemctl daemon-reload
-  sudo certbot delete --cert-name microvm           # if Let's Encrypt was used
-  sudo rm -rf /opt/microvm /etc/microvm /var/lib/microvm
-  sudo userdel microvm
-  # if ufw is active, remove the "fcvmd API" and "microVM ssh" rules (sudo ufw status numbered)
+  sudo certbot delete --cert-name snark           # if Let's Encrypt was used
+  sudo rm -rf /opt/snark /etc/snark /var/lib/snark
+  sudo userdel snark
+  # if ufw is active, remove the "snarkd API" and "microVM ssh" rules (sudo ufw status numbered)
   ```
 
 ## Building
@@ -583,13 +583,13 @@ each command through a separate `ssh host command`.
 **Guest image** (no root needed; normally done by the installer):
 
 ```sh
-STATE_DIR=$PWD/build MICROVM_CONF=/dev/null scripts/build-image.sh debian-13
+STATE_DIR=$PWD/build SNARK_CONF=/dev/null scripts/build-image.sh debian-13
 ```
 
 The installer uses `build/images/<image>` if present instead of building again.
 
-**Rust binaries**: `client-rs/build-dist.sh` builds `snark` and `fcvm-tui` for all client platforms
-into `client/dist/`, and `fcvm-top` for the build host into `bin/`. It needs rustup with the
+**Rust binaries**: `client-rs/build-dist.sh` builds `snark` and `snark-tui` for all client platforms
+into `client/dist/`, and `snark-top` for the build host into `bin/`. It needs rustup with the
 `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and
 `x86_64-apple-darwin` targets, [zig](https://ziglang.org/) and
 [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), and
@@ -601,7 +601,7 @@ in `client-rs/`.
 real connections between network namespaces; it changes nothing on the host and runs without root if
 bubblewrap is installed. `SNARK_TEST_LAN_IP` sets the host's LAN address in the test (private, outside
 the VM subnet), e.g. `SNARK_TEST_LAN_IP=192.168.77.10 tests/firewall.sh`; with sudo, pass it after
-`sudo`. `sudo /opt/microvm/setup/selftest.sh` runs the end-to-end test against the
+`sudo`. `sudo /opt/snark/setup/selftest.sh` runs the end-to-end test against the
 installed service, including a LAN grant to the default gateway. It only deletes VMs it created (and leftovers from interrupted runs, which it recognises
 by names starting with `selftest`).
 
@@ -609,17 +609,17 @@ by names starting with `selftest`).
 
 | path | contents |
 |---|---|
-| `config/microvm.conf` | configuration template with all settings |
-| `service/fcvmd.py` | API daemon |
+| `config/snark.conf` | configuration template with all settings |
+| `service/snarkd.py` | API daemon |
 | `scripts/` | image build and per-VM lifecycle scripts (run unprivileged) |
 | `guest/` | files added to the guest image: init script, readiness unit, sshd configuration |
 | `setup/install.sh`, `setup/selftest.sh` | installer and end-to-end test |
 | `setup/net-up.sh`, `setup/net-down.sh` | bridge, tap devices and firewall rules (root) |
-| `setup/egress-apply.sh`, `systemd/microvm-egress.service` | applies per-VM LAN grants (root) |
-| `setup/jail-*.sh`, `systemd/microvm@.service`, `polkit/` | per-VM jailer units (root) |
+| `setup/egress-apply.sh`, `systemd/snark-egress.service` | applies per-VM LAN grants (root) |
+| `setup/jail-*.sh`, `systemd/snark@.service`, `polkit/` | per-VM jailer units (root) |
 | `setup/tls-*.sh`, `setup/cf-*.py` | Let's Encrypt via Cloudflare DNS-01 |
 | `systemd/` | unit files |
-| `client/` | client installer and the bash client served by fcvmd |
+| `client/` | client installer and the bash client served by snarkd |
 | `client-rs/` | Rust clients and the host monitor |
 | `tests/` | firewall test in network namespaces |
 
@@ -652,5 +652,5 @@ publish built images, their licenses apply to you.
 The prebuilt client binaries statically link Rust crates, the Rust standard library and, on Linux,
 musl libc, all under permissive licenses (Apache-2.0, MIT, ISC, BSD-3-Clause, Zlib, Unicode-3.0,
 CDLA-Permissive-2.0). `client-rs/build-dist.sh` generates `THIRD-PARTY-LICENSES` with
-[cargo-about](https://github.com/EmbarkStudios/cargo-about); fcvmd serves it with `LICENSE` and
-`NOTICE` under `/dl/`, and the client installer saves all three to `~/.local/share/fcvm/licenses/`.
+[cargo-about](https://github.com/EmbarkStudios/cargo-about); snarkd serves it with `LICENSE` and
+`NOTICE` under `/dl/`, and the client installer saves all three to `~/.local/share/snark/licenses/`.

@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
-name = "fcvm-cli"
-description = "snark: command-line client for the fcvmd microVM API"
+name = "snark-top"
+description = "snark-top: btop-style host monitor for the snarkd microVM server (runs on the server)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "snark"
+name = "snark-top"
 path = "src/main.rs"
 
 [dependencies]
-fcvm-core.workspace = true
+snark-core.workspace = true
 clap.workspace = true
 serde_json.workspace = true
-clap_complete = { version = "=4.6.11", features = ["unstable-dynamic"] }
+ratatui = "0.29"
+libc = "0.2"
