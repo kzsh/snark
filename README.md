@@ -564,19 +564,12 @@ each command through a separate `ssh host command`.
   ports and set `EXTERNAL_HOST` to the public name.
 - **Docker and ufw**: the firewall rules are inserted at the top of the `FORWARD` and `INPUT` chains
   and coexist with both.
-- **Uninstall**:
-  ```sh
-  sudo systemctl stop 'snark@*'
-  sudo systemctl disable --now snarkd snark-net
-  sudo /opt/snark/setup/net-down.sh
-  sudo rm -f /etc/systemd/system/{snarkd,snark-net,snark-egress,snark@}.service \
-             /etc/polkit-1/rules.d/50-snark.rules /usr/local/bin/snark-top
-  sudo systemctl daemon-reload
-  sudo certbot delete --cert-name snark           # if Let's Encrypt was used
-  sudo rm -rf /opt/snark /etc/snark /var/lib/snark
-  sudo userdel snark
-  # if ufw is active, remove the "snarkd API" and "microVM ssh" rules (sudo ufw status numbered)
-  ```
+- **Uninstall**: `sudo /opt/snark/setup/uninstall.sh` (or `setup/uninstall.sh` from the checkout)
+  deletes all VMs and their disks, stops and removes the services, firewall rules, bridge, polkit
+  rule, the installer's ufw rules and the Let's Encrypt certificate, then `/opt/snark`,
+  `/etc/snark`, `STATE_DIR` and the `snark` user. It asks first; `--yes` skips the question. Clients
+  remove `~/.local/bin/snark{,-tui}`, `~/.config/snark` and `~/.local/share/snark`
+  (after `snark agent uninstall` if they installed the agent service).
 
 ## Building
 
