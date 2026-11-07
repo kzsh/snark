@@ -14,6 +14,16 @@ beyond it.
   namespace, with Firecracker's seccomp filters. Its tap device can only be opened by its uid. The
   daemon grants the jailed uid access to the VM's files with ACLs. The jailer's PID namespace and
   cgroup features are not used; the units live in systemd's cgroups.
+- **Host escape.** Root inside a VM can reach the host through the host kernel's IPv4 checksum
+  path. Guest-supplied checksum metadata can rewrite an IPv4 header while the host processes the
+  frame from that guest, disclosing and writing host physical memory
+  ([PwnEscape](https://pwn.ai/blog/pwnescape), CVE-2026-99999). Kernel commit 6785011f8b16
+  (`ipv4: validate checksum_start before completing checksum`) fixes it; no Firecracker setting
+  closes it. With that primitive, guest root maps host RAM through `/dev/mem` and writes
+  the serial port through `/dev/port` to pick the registers the vCPU thread restores when it
+  returns from `KVM_RUN`, then calls Firecracker's own code with them. The jailer's uid, gid and
+  chroot cap that at one unprivileged VMM process. The seccomp filters confine it to the
+  calls Firecracker itself makes, and a call outside that set kills the VMM instead.
 - **Network.** Guests can reach the internet but not the host, other guests (bridge ports are
   isolated) or private ranges, except LAN destinations explicitly granted to that VM (checked per
   packet, revocable). The root helper that applies grants treats the grants file as untrusted.
