@@ -13,6 +13,7 @@ JSON.
 | `GET` | `/v1/vms/{id}[?wait=SECONDS]` | one VM; with `wait`, blocks while the VM is in a transitional state |
 | `GET` | `/v1/vms/{id}/credentials[?wait=SECONDS]` | SSH credentials; `409` until the VM is running |
 | `GET` | `/v1/vms/{id}/console` | provisioning log and serial console (last 64 KiB each) |
+| `POST` | `/v1/vms/{id}/environment` | seed or forget variables in the VM's `/etc/environment`; `409` while the VM is provisioning or switching |
 | `POST` | `/v1/vms/{id}/stop` | graceful shutdown; disk, keys and port are kept |
 | `POST` | `/v1/vms/{id}/start` | start a stopped VM |
 | `DELETE` | `/v1/vms/{id}` | stop and delete everything, also during provisioning |
@@ -33,7 +34,8 @@ The maximum `wait` is 600 seconds.
 Create request body (all fields optional):
 
 ```json
-{"name": "ci-42", "image": "debian-13", "vcpus": 2, "mem_mib": 2048, "disk_gib": 10, "ttl_seconds": 3600}
+{"name": "ci-42", "image": "debian-13", "vcpus": 2, "mem_mib": 2048, "disk_gib": 10, "ttl_seconds": 3600,
+ "env": ["GITHUB_TOKEN=ghp_…", "GIT_EMAIL=me@example.com"]}
 ```
 
 VM states:

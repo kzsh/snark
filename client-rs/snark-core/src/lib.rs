@@ -4,16 +4,20 @@
 //! * [`config`]: resolve server URL / token / TLS settings (flags > env > config files > URL baked
 //!   into the binary by the server it was downloaded from).
 //! * [`api`]: blocking HTTPS client (rustls + Mozilla roots, optional custom CA / insecure).
+//! * [`envfile`]: named variable sets to seed VMs with, from `$CONFIG/snark/environments`
+//!   (`--env-add` / `--env-rm`).
 //! * [`types`]: API data types.
 //! * [`cache`]: local credential cache, generated `ssh_config`, ssh invocation helpers.
 
 pub mod api;
 pub mod cache;
 pub mod config;
+pub mod envfile;
 pub mod types;
 
 pub use api::Api;
 pub use config::{Config, Overrides};
+pub use envfile::EnvFile;
 pub use types::*;
 
 use std::fmt;

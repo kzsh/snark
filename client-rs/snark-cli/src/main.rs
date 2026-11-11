@@ -6,9 +6,9 @@ use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use clap_complete::CompleteEnv;
 use serde_json::{json, Value};
 use snark_core::{
-    cache, client_name_from_host, config, human_duration, parse_duration, Api, Config,
-    CreateOutcome, CreateRequest, EgressGrant, EgressInfo, Error, GrantRequest, Overrides, Result,
-    Vm,
+    cache, client_name_from_host, config, envfile, human_duration, parse_duration, Api, Config,
+    CreateOutcome, CreateRequest, EgressGrant, EgressInfo, EnvFile, Error, GrantRequest, Overrides,
+    Result, Vm,
 };
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::os::unix::process::CommandExt;
@@ -111,6 +111,8 @@ enum Cmd {
         #[arg(long, default_value_t = 120)]
         wait: u64,
     },
+    /// Change a VM that exists already: `snark update vm-0928345 --env-add gh`
+    Update(UpdateArgs),
     /// Stop a running VM (keeps disk, credentials and port)
     Stop {
         #[arg(add = vm_candidates())]
@@ -265,6 +267,21 @@ struct CreateArgs {
     /// Max seconds to wait for the VM to become ready
     #[arg(long, default_value_t = 300)]
     timeout: u64,
+    /// Seed these named variable sets into the VM (default: none)
+    #[arg(long = "env-add", value_name = "NAME", add = env_file_candidates())]
+    env_add: Vec<String>,
+}
+
+#[derive(Args)]
+struct UpdateArgs {
+    #[arg(add = vm_candidates())]
+    vm: String,
+    /// Set these named variable sets (~/.config/snark/environments/NAME.yaml), later names winning
+    #[arg(long = "env-add", value_name = "NAME", add = env_file_candidates())]
+    env_add: Vec<String>,
+    /// Forget the variables those names define, whatever the VM holds for them now
+    #[arg(long = "env-rm", value_name = "NAME", add = env_file_candidates())]
+    env_rm: Vec<String>,
 }
 
 fn main() -> ExitCode {
@@ -317,6 +334,16 @@ fn vm_candidates() -> ArgValueCandidates {
             }
         }
         out
+    })
+}
+
+/// Names the files under `$CONFIG/snark/environments` define.
+fn env_file_candidates() -> ArgValueCandidates {
+    ArgValueCandidates::new(|| {
+        EnvFile::names()
+            .into_iter()
+            .map(CompletionCandidate::new)
+            .collect()
     })
 }
 
@@ -504,6 +531,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.cmd {
         Cmd::Create(a) => {
             let api = api(g)?;
+            let files = EnvFile::load_all(&a.env_add)?;
             let req = CreateRequest {
                 image: a.image,
                 vcpus: a.vcpus,
@@ -511,6 +539,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 disk_gib: a.disk,
                 ttl_seconds: a.ttl,
                 name: a.name.clone(),
+                env: (!files.is_empty()).then(|| envfile::merge(&files)),
             };
             if !g.json && !a.no_wait {
                 eprintln!("creating VM (waiting up to {}s)...", a.timeout);
@@ -839,6 +868,25 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 print_json(&json!({"vm": v}))
             } else {
                 println!("{} {}", v.id, v.status)
+            }
+        }
+        Cmd::Update(a) => {
+            if a.env_add.is_empty() && a.env_rm.is_empty() {
+                return Err(Error::msg(
+                    "nothing to update: pass --env-add <name> and/or --env-rm <name>",
+                ));
+            }
+            let api = api(g)?;
+            let id = api.resolve(&a.vm)?;
+            let mut rm = vec![];
+            for name in &a.env_rm {
+                rm.extend(EnvFile::keys_of(name)?);
+            }
+            let v = api.update_env(&id, &envfile::merge(&EnvFile::load_all(&a.env_add)?), &rm)?;
+            if g.json {
+                print_json(&json!({"vm": v}))
+            } else {
+                println!("{} {} set, {} removed", v.id, a.env_add.len(), rm.len());
             }
         }
         Cmd::Stop { vm, wait } => {

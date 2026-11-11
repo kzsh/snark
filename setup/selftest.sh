@@ -144,7 +144,7 @@ case "$(uname -m)" in x86_64) PLAT=linux-x86_64 ;; aarch64) PLAT=linux-aarch64 ;
 if [ -n "$PLAT" ] && [ -x "/opt/snark/client/dist/$PLAT/snark" ]; then
     RC="$W/rc"; mkdir -p "$RC/bin"
     if curl -fsS "${TLSOPT[@]}" "$U/dl/$PLAT/snark" -o "$RC/bin/snark" && chmod +x "$RC/bin/snark"; then
-        FC=(env -u SNARK_URL XDG_CONFIG_HOME="$RC/cfg" XDG_DATA_HOME="$RC/data" SNARK_TOKEN="$TOKEN" "$RC/bin/snark")
+        FC=(env -u SNARK_URL XDG_CONFIG_HOME="$RC/cfg" XDG_DATA_HOME="$RC/data" SNARK_TOKEN="$TOKEN" SNARK_TEST_A=selftest-a SNARK_TEST_B=selftest-b "$RC/bin/snark")
         [ "${TLS_MODE:-selfsigned}" = selfsigned ] && FC=(env SNARK_CACERT="$TLS_CERT" "${FC[@]}")
         burl=$("${FC[@]}" config --json 2>/dev/null | jq -r .embedded_url)
         [ "$burl" = "$(jq -nr --arg h "$EXTERNAL_HOST" --arg p "$API_PORT" '"https://\($h):\($p)"')" ] && ok "rust client: server URL baked in ($burl)" || bad "rust client embedded url: $burl"
@@ -157,6 +157,16 @@ if [ -n "$PLAT" ] && [ -x "/opt/snark/client/dist/$PLAT/snark" ]; then
             if "${FC[@]}" scp -q -o BatchMode=yes "$RC/up.txt" selftest-rust:up.txt && "${FC[@]}" scp -q -o BatchMode=yes "$rid:up.txt" "$RC/down.txt" \
                 && cmp -s "$RC/up.txt" "$RC/down.txt"; then ok "rust client: snark scp to and from the VM (by name and id)"; else bad "rust client scp round trip"; fi
             "${FC[@]}" agent status 2>/dev/null | grep -q "$rid" && ok "rust client: VM key loaded in snark's own agent" || bad "rust client: key not in snark agent"
+            mkdir -p "$RC/cfg/snark/environments"
+            printf 'environment:\n  - SNARK_TEST_A: $SNARK_TEST_A\n  - SNARK_TEST_B: $SNARK_TEST_B\n' > "$RC/cfg/snark/environments/selftest.yaml"
+            if "${FC[@]}" update "$rid" --env-add selftest >/dev/null 2>&1; then
+                got=$("${FC[@]}" ssh "$rid" -o BatchMode=yes -- printenv SNARK_TEST_A SNARK_TEST_B 2>/dev/null | tr '\n' ' ')
+                [ "$got" = "selftest-a selftest-b " ] && ok "rust client: snark update --env-add resolves names from this environment" || bad "rust client env-add: '$got'"
+            else bad "rust client update --env-add failed"; fi
+            "${FC[@]}" update "$rid" --env-rm selftest >/dev/null 2>&1
+            if "${FC[@]}" ssh "$rid" -o BatchMode=yes -- printenv SNARK_TEST_A >/dev/null 2>&1; then
+                bad "rust client: --env-rm left SNARK_TEST_A set"
+            else ok "rust client: snark update --env-rm forgets those names"; fi
             "${FC[@]}" rm "$rid" >/dev/null 2>&1 && ok "rust client: snark rm" || bad "rust client rm"
             "${FC[@]}" agent stop >/dev/null 2>&1
         fi

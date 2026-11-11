@@ -306,6 +306,9 @@ pub struct CreateRequest {
     pub ttl_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// `NAME=value` pairs written to the VM's `/etc/environment` before its first boot
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]

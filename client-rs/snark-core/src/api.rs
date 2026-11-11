@@ -217,6 +217,17 @@ impl Api {
         )
     }
 
+    /// `POST /v1/vms/{id}/environment`: seed `add` and drop the names in `rm` from the VM's
+    /// `/etc/environment`, over ssh when it runs and over its disk image when it does not.
+    pub fn update_env(&self, id: &str, add: &[String], rm: &[String]) -> Result<Vm> {
+        let body = serde_json::json!({"add": add, "rm": rm});
+        Self::vm_from(
+            &self
+                .json("POST", &format!("/v1/vms/{id}/environment"), Some(&body), 0)?
+                .1,
+        )
+    }
+
     pub fn stop(&self, id: &str) -> Result<Vm> {
         Self::vm_from(&self.json("POST", &format!("/v1/vms/{id}/stop"), None, 0)?.1)
     }

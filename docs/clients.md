@@ -26,6 +26,8 @@ server use `--cacert` / `SNARK_CACERT`.
 
 ```sh
 snark create [--name N] [--vcpus N] [--mem MiB] [--disk GiB] [--ttl SECONDS] [--no-wait]
+             [--env-add NAME]...
+snark update <vm> [--env-add NAME]... [--env-rm NAME]...   # variables from the VM's environment
 snark ls
 snark status <vm> [--wait SECONDS]
 snark creds [<vm>]                  # save credentials (all running VMs if none given)
@@ -53,9 +55,29 @@ exact ID or name wins over a prefix, and an ambiguous prefix is an error listing
 `scp`/`rsync` hosts only exact IDs and names count, so real hosts are never mistaken for VMs.
 Every command accepts `--json`.
 
-**Shell completion** completes subcommands, flags and VM IDs and names (listed from the server, or
-from the local credential cache if the server does not answer within 2 seconds). Load it at shell
-startup, so it always matches the installed binary:
+**Environment files.** `--env-add` names a file in `~/.config/snark/environments`, whose variables
+reach the VM before its first shell starts:
+
+```yaml
+# ~/.config/snark/environments/gh.yaml
+environment:
+  - GITHUB_TOKEN: $GITHUB_TOKEN
+  - GIT_EMAIL: $GIT_EMAIL
+```
+
+`$NAME` (or `${NAME}`) resolves from this machine's environment when the file loads and `$$` stands
+for a literal `$`, so the VM receives literals: its `/etc/environment`, the file `pam_env` reads for
+every ssh, scp and rsync session rather than only login shells, expands nothing at all. A name
+repeated within a file or across `--env-add` arguments takes the last value written.
+`snark update <vm> --env-rm NAME` forgets the names one file lists, whatever the VM holds for them
+now, and edits only what snark wrote there: whatever else sets the same variable keeps its value.
+`/etc/environment` belongs to snark, so hand edits there are replaced at the next boot. Values the VM
+cannot hold fail here instead: `#`, where the VM cuts a line; matching quotes around a value, which it
+strips; whitespace inside a value or at its edges; and a name that is not letters, digits and `_`.
+
+**Shell completion** completes subcommands, flags, VM IDs and names (listed from the server, or from
+the local credential cache if the server does not answer within 2 seconds), and the names in
+`~/.config/snark/environments`. Load it at shell startup, so it always matches the installed binary:
 
 ```sh
 echo 'source <(COMPLETE=bash snark)' >> ~/.bashrc

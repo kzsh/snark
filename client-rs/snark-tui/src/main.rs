@@ -116,6 +116,7 @@ impl Form {
             disk_gib: num("disk", &f[3].1)?,
             ttl_seconds: num("ttl", &f[4].1)?,
             image: None,
+            env: None,
         })
     }
 }
