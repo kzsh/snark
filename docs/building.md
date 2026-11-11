@@ -23,7 +23,9 @@ bubblewrap is installed. `SNARK_TEST_LAN_IP` sets the host's LAN address in the 
 the VM subnet), e.g. `SNARK_TEST_LAN_IP=192.168.77.10 tests/firewall.sh`; with sudo, pass it after
 `sudo`. `sudo /opt/snark/setup/selftest.sh` runs the end-to-end test against the
 installed service, including a LAN grant to the default gateway. It only deletes VMs it created (and leftovers from interrupted runs, which it recognises
-by names starting with `selftest`).
+by names starting with `selftest`). `tests/env.sh` checks the per-VM variables without starting
+anything: what `snark` writes into a disk image it has not mounted, what ssh needs before it will
+trust a VM, and what `snarkd` accepts and keeps in a VM's `/etc/environment`.
 
 ## Repository layout
 

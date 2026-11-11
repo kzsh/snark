@@ -12,7 +12,8 @@ API (all /v1 routes need `Authorization: Bearer <token>`):
   GET    /snark[.sha256], /snark.sh[.sha256] public: linux-x86_64 cli binary / legacy bash client
   GET    /v1/images
   GET    /v1/vms
-  POST   /v1/vms[?wait=SECONDS]          {"image","vcpus","mem_mib","disk_gib","ttl_seconds","name"}
+  POST   /v1/vms[?wait=SECONDS]          {"image","vcpus","mem_mib","disk_gib","ttl_seconds","name","env"}
+  POST   /v1/vms/{id}/environment        {"add":["K=V"],"rm":["K"]}: seed/unset /etc/environment
   GET    /v1/vms/{id}[?wait=SECONDS]     long-polls until the VM leaves a transitional state
   GET    /v1/vms/{id}/credentials[?wait=SECONDS]
   GET    /v1/vms/{id}/console            last 64 KiB of serial console + provisioning log
@@ -54,6 +55,8 @@ MAX_WAIT = 600
 ID_RE = re.compile(r"^vm-[0-9a-f]{10}$")
 IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{0,64}$")
+ENV_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+ENV_PAIR_RE = re.compile(r"^[A-Za-z0-9_]+=")
 GRANT_ID_RE = re.compile(r"^g-[0-9a-f]{8}$")
 CLIENT_ID_RE = re.compile(r"^c-[0-9a-f]{8}$")
 CLIENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
@@ -63,6 +66,47 @@ PORTS_RE = re.compile(r"^([1-9][0-9]{0,4})(?:-([1-9][0-9]{0,4}))?$")
 
 def log(msg):
     print(time.strftime("%Y-%m-%dT%H:%M:%S ") + msg, flush=True)
+
+
+# snark writes its own variables to a per-VM file, so `snark update` can add and drop names
+# without touching what the image shipped
+ENV_FILE = "snark-env"
+
+
+def write_env(vm_dir, env):
+    p = os.path.join(vm_dir, ENV_FILE)
+    with open(p + ".new", "w") as f:
+        f.write("".join(v + "\n" for v in env))
+    os.chmod(p + ".new", 0o600)
+    os.replace(p + ".new", p)
+
+
+def env_pairs(pairs):
+    """Reject what the guest's pam_env could not read out of /etc/environment."""
+    if not isinstance(pairs, list) or any(not isinstance(v, str) or not ENV_PAIR_RE.match(v) for v in pairs):
+        raise ApiError(400, "env must be a list of NAME=value strings")
+
+
+def env_names(names):
+    if not isinstance(names, list) or any(not isinstance(k, str) or not ENV_NAME_RE.match(k) for k in names):
+        raise ApiError(400, "rm must be a list of variable names")
+
+
+def merge_env(cur, add, rm):
+    """What /etc/environment holds after seeding `add` and forgetting the names in `rm`.
+
+    A name already present keeps its position: only its value changes. Removal matches names, since
+    the values the VM holds now say nothing about what the caller meant to remove.
+    """
+    out = list(cur)
+    for v in add:
+        at = next((i for i, x in enumerate(out) if x.startswith(v.split("=", 1)[0] + "=")), None)
+        if at is None:
+            out.append(v)
+        else:
+            out[at] = v
+    drop = set(rm)
+    return [v for v in out if v.split("=", 1)[0] not in drop]
 
 
 def load_conf(path):
@@ -532,7 +576,7 @@ class Manager:
     def create(self, req, owner=None):
         if not isinstance(req, dict):
             raise ApiError(400, "body must be a JSON object")
-        unknown = set(req) - {"image", "vcpus", "mem_mib", "disk_gib", "ttl_seconds", "name"}
+        unknown = set(req) - {"image", "vcpus", "mem_mib", "disk_gib", "ttl_seconds", "name", "env"}
         if unknown:
             raise ApiError(400, f"unknown fields: {sorted(unknown)}")
         image = req.get("image") or self.cfg.default_image
@@ -541,6 +585,8 @@ class Manager:
         name = req.get("name") or ""
         if not isinstance(name, str) or not NAME_RE.match(name):
             raise ApiError(400, "name must match [A-Za-z0-9._-]{0,64}")
+        env = req.get("env") or []
+        env_pairs(env)
         vals = {}
         for k, dflt in self.cfg.defaults.items():
             v = req.get(k, dflt)
@@ -577,11 +623,42 @@ class Manager:
             with open(os.path.join(d, "params.env"), "w") as f:
                 f.write(f"VM_ID={vid}\nSLOT={vm['slot']}\nIMAGE={image}\nVCPUS={vm['vcpus']}\n"
                         f"MEM_MIB={vm['mem_mib']}\nDISK_GIB={vm['disk_gib']}\nGUEST_USER={vm['user']}\n")
+            if env:
+                write_env(d, env)
             self.vms[vid] = vm
             self.save(vm)
             self.cond.notify_all()
         log(f"{vid}: queued create {image} {vals} slot={vm['slot']} owner={owner or 'admin'}")
         self.submit(self._create, vm)
+        return vm
+
+    def env_update(self, vid, req):
+        """Seed `add` and drop the names in `rm` from the VM's /etc/environment."""
+        if not isinstance(req, dict):
+            raise ApiError(400, "body must be a JSON object")
+        unknown = set(req) - {"add", "rm"}
+        if unknown:
+            raise ApiError(400, f"unknown fields: {sorted(unknown)}")
+        add, rm = req.get("add") or [], req.get("rm") or []
+        env_pairs(add)
+        env_names(rm)
+        vm = self.get(vid)
+        if vm["status"] in TRANSITIONAL:
+            raise ApiError(409, f"cannot change the environment while {vm['status']}")
+        if vm["status"] != "running" and not os.path.exists(os.path.join(self.vm_dir(vid), "vm.json")):
+            raise ApiError(409, f"no disk image to change for {vid}")
+        with self.cond:
+            d = self.vm_dir(vid)
+            try:
+                with open(os.path.join(d, ENV_FILE)) as f:
+                    env = [ln.strip() for ln in f if ln.strip()]
+            except FileNotFoundError:
+                env = []
+            write_env(d, merge_env(env, add, rm))
+        try:
+            self.run_script(vm, "vm-env.sh")
+        except Exception as e:
+            raise ApiError(500, f"environment update failed: {e}")
         return vm
 
     def _create(self, vm):
@@ -1206,6 +1283,8 @@ def make_handler(mgr, expected_auth, limiter):
                             raise ApiError(404, "no such grant")
                         mgr.egress_revoke(vid, rest[1] if len(rest) == 2 else None)
                         return self.send_json(200, mgr.egress_info(mgr.get(vid)))
+                    if rest == ["environment"] and method == "POST":
+                        return self.send_json(200, {"vm": mgr.public(mgr.env_update(vid, self.body()))})
                     if rest == ["start"] and method == "POST":
                         return self.send_json(202, {"vm": mgr.public(mgr.start(vid))})
                     if rest == ["stop"] and method == "POST":

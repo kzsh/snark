@@ -21,6 +21,10 @@ want=$((DISK_GIB * 1024 * 1024 * 1024))
 [ "$want" -gt "$base" ] && truncate -s "$want" "$RUN_DIR/rootfs.ext4"   # guest grows fs on boot
 # kernel is public; hard link (world-readable) instead of copying 40+ MB per VM
 ln -f "$IMG_DIR/vmlinux" "$RUN_DIR/vmlinux" 2>/dev/null || cp "$IMG_DIR/vmlinux" "$RUN_DIR/vmlinux"
+if [ -f "$VM_DIR/snark-env" ]; then
+    log "seeding environment"
+    inject_env "$RUN_DIR/rootfs.ext4"
+fi
 
 log "generating ssh credentials (ed25519)"
 rm -f "$VM_DIR/id_ed25519" "$VM_DIR/id_ed25519.pub"

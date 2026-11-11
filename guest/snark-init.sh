@@ -64,6 +64,11 @@ if [ -n "$KEY_B64" ]; then
     chmod 0600 "$HOME_DIR/.ssh/authorized_keys"
 fi
 
+# --- environment (every boot: `snark update` rewrites the seed while the VM is stopped) ---------
+if [ -f /etc/snark-env ]; then
+    install -m 0644 /etc/snark-env /etc/environment
+fi
+
 # --- ssh host key (unique per VM, generated on first boot): Ed25519 only -----
 rm -f /etc/ssh/ssh_host_rsa_key* /etc/ssh/ssh_host_ecdsa_key* /etc/ssh/ssh_host_dsa_key*
 [ -s /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -C "root@${HN:-snark}" -f /etc/ssh/ssh_host_ed25519_key

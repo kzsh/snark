@@ -49,6 +49,33 @@ load_vm() {
     fi
 }
 
+# snark's own variable file, written into a rootfs image that is not mounted: debugfs needs no
+# mount, so a VM needs no running instance to take new variables
+inject_env() {
+    [ -f "$VM_DIR/snark-env" ] || return 0
+    [ -f "$1" ] || die "no disk image at $1"
+    local cmds log
+    cmds=$(mktemp) || die "no room for a debugfs command file"
+    log=$(mktemp) || { rm -f "$cmds"; die "no room for a debugfs command file"; }
+    # a replaced file is a new inode: debugfs refuses to write over one that exists
+    debugfs -w -R 'rm /etc/snark-env' "$1" >/dev/null 2>&1   # absent until the image carries it
+    printf 'write %s/snark-env /etc/snark-env\nsif /etc/snark-env mode 0100644\n' "$VM_DIR" > "$cmds"
+    # debugfs reports a failed command and exits 0 anyway, so its output carries the failure
+    if ! debugfs -w -f "$cmds" "$1" >"$log" 2>&1 ||
+        grep -Ei 'error|not found|cannot|failed|exists' "$log" | grep -vq '^debugfs [0-9]'; then
+        rm -f "$cmds" "$log"
+        die "cannot write the environment to $1"
+    fi
+    rm -f "$cmds" "$log"
+}
+
+# sshd needs one "<host> <type> <key>" line per host key; hostkeys.pub lists "<type> <key>"
+write_known_hosts() {
+    local kh="$2.new"
+    awk -v h="$1" '{print h, $0}' "$VM_DIR/hostkeys.pub" > "$kh" && mv "$kh" "$2" ||
+        die "cannot build the guest's host keys into $2"
+}
+
 vm_running() {
     if [ "$USE_JAILER" = 1 ]; then
         systemctl is-active --quiet "$UNIT"

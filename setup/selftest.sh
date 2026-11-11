@@ -32,7 +32,7 @@ for v in $("${C[@]}" "$U/v1/vms" | jq -r '.vms[] | select(.name|startswith("self
 done
 
 t0=$SECONDS
-r=$("${C[@]}" -d '{"vcpus":1,"mem_mib":1024,"name":"selftest"}' "$U/v1/vms?wait=180")
+r=$("${C[@]}" -d '{"vcpus":1,"mem_mib":1024,"name":"selftest","env":["SNARK_TEST_A=selftest-a","SNARK_TEST_B=selftest-b"]}' "$U/v1/vms?wait=180")
 id=$(jq -r .vm.id <<<"$r"); st=$(jq -r .vm.status <<<"$r"); [ "$id" != null ] && CREATED+=("$id")
 [ "$st" = running ] && ok "sync create $id running in $((SECONDS - t0))s" || { bad "sync create: $(jq -c . <<<"$r")"; exit 1; }
 jq -r .credentials.private_key <<<"$r" > "$W/key"; chmod 600 "$W/key"
@@ -62,6 +62,8 @@ hk=$(jq -r '.credentials.host_keys|map(split(" ")[0])|join(",")' <<<"$r")
 kex=$(ssh -v "${S[@]:1}" true 2>&1 | sed -n 's/.*kex: algorithm: //p' | head -1)
 case "$kex" in *25519*) ok "ssh key exchange: $kex" ;; *) bad "unexpected ssh kex: $kex" ;; esac
 out=$("${S[@]}" 'echo "$(hostname) $(id -un) $(. /etc/os-release; echo $PRETTY_NAME) $(nproc)cpu $(df -h / | awk "NR==2{print \$2}")"; sudo -n true && echo SUDO_OK') && ok "ssh via $host:$port (strict host key): $out" || bad "ssh failed"
+out=$("${S[@]}" 'printenv SNARK_TEST_A SNARK_TEST_B' 2>/dev/null | tr '\n' ' ')
+[ "$out" = "selftest-a selftest-b " ] && ok "variables from the create request reach every ssh session" || bad "seeded variables missing (printenv: $out)"
 "${S[@]}" 'curl -s -o /dev/null -m 10 -w "%{http_code}" https://deb.debian.org/' | grep -qE '^(200|30[0-9])$' && ok "guest internet egress + DNS" || bad "guest egress"
 # isolation probes run *inside* the guest; they only pass if ssh worked and the connection failed there
 probe() { "${S[@]}" "curl -s -o /dev/null -m 4 -k https://$1:$API_PORT/healthz && echo REACHABLE || echo BLOCKED" 2>/dev/null | tail -1; }
