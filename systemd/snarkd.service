@@ -25,6 +25,8 @@ ProtectSystem=strict
 ReadWritePaths=/var/lib/snark
 ProtectHome=yes
 PrivateTmp=yes
+# the site listens on 443, a privileged port
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

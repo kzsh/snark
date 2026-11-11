@@ -9,10 +9,12 @@ each command through a separate `ssh host command`.
   (`-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cm-%C`, as `snark ssh`,
   `snark scp` and `snark rsync` do)
   avoids most new connections altogether.
-- **API, failed authentication**: after `AUTH_FAIL_LIMIT` (10) failures within `AUTH_FAIL_WINDOW`
-  (300 s), further requests with an invalid token from that IP get `429`. Requests with a valid
-  token are not affected, so clients sharing an IP keep working.
-- **API, authenticated requests**: a per-IP budget of `REQ_RATE_PER_SEC` (20) with bursts of
-  `REQ_BURST` (200). Long-polling with `?wait=` counts as one request.
-- **API connections**: at most `MAX_CONN_PER_IP` (64) and `MAX_CONN_TOTAL` (512) concurrent
-  connections, plus a kernel-level ceiling on new connections (`NET_API_NEWCONN_PER_MIN`).
+- **Failed authentication** (API and site, where the documentation and installers are public): after
+  `AUTH_FAIL_LIMIT` (10) failures within `AUTH_FAIL_WINDOW` (300 s), further requests with an invalid
+  token from that IP get `429`. Requests with a valid token are not affected, so clients sharing an IP
+  keep working.
+- **Authenticated requests, and the files the site serves**: a per-IP budget of `REQ_RATE_PER_SEC` (20)
+  with bursts of `REQ_BURST` (200). Long-polling with `?wait=` counts as one request.
+- **Connections**: at most `MAX_CONN_PER_IP` (64) and `MAX_CONN_TOTAL` (512) concurrent connections on
+  either listener, plus a kernel-level ceiling on new connections
+  (`NET_API_NEWCONN_PER_MIN`, counted over the API and site ports together).

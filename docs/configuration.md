@@ -7,6 +7,7 @@ The file in `config/` documents every setting. The ones most likely to need chan
 |---|---|---|
 | `EXTERNAL_HOST` | detected at install | host name or IP returned to clients in credentials |
 | `API_PORT` | `8443` | HTTPS port of the API |
+| `SNARK_SITE_PORT` | `443` | HTTPS port of the site that serves the documentation and the client install commands (`0` = off) |
 | `SSH_PORT_BASE` | `22000` | VM in slot N is reachable on host port `SSH_PORT_BASE + N` |
 | `SLOT_COUNT` | `64` | maximum number of VMs (one tap device and one port each) |
 | `SUBNET_PREFIX` | `172.30.0` | /24 used for guests on the bridge |

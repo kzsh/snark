@@ -95,3 +95,19 @@ curl -H "Authorization: Bearer $TOKEN" -d '{"ttl_seconds": 3600}' \
 
 Error responses have the form `{"error": "..."}`. Rate-limited requests get `429` with a
 `Retry-After` header.
+
+## Install files and documentation
+
+`GET /healthz` answers `{"ok": true}` on both listeners without a token. Everything else below
+`SNARK_SITE_PORT` (443) is public, so a computer with no server URL still knows what to run:
+
+| method | path | description |
+|---|---|---|
+| `GET` | `/` | what to run on a new client computer: the installer, the token file, the TLS mode and the VM ssh port range |
+| `GET` | `/docs`, `/docs/{page}` | these pages, rendered from `docs/` on the server |
+| `GET` | `/cert.pem` | the server certificate, for clients behind `curl --cacert` and `snark --cacert` (self-signed mode only) |
+| `GET` | `/install.sh`, `/snark.sh[.sha256]` | installers, with this server's API URL substituted |
+| `GET` | `/dl[/<platform>/<bin>[.sha256]]`, `/snark[.sha256]` | `snark` and `snark-tui` for every platform, the licenses, and the checksums |
+
+All of these answer on `API_PORT` (8443) too, for hosts that already know the URL; those paths are
+the API's public half.

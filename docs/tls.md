@@ -1,11 +1,12 @@
 # TLS
 
-The API only listens on HTTPS (TLS 1.2 minimum; in practice TLS 1.3 with X25519). Certificates are
-ECDSA P-384.
+The API and the documentation site listen on HTTPS only (TLS 1.2 minimum; in practice TLS 1.3 with
+X25519). Certificates are ECDSA P-384.
 
 **Self-signed** (`TLS_MODE=selfsigned`, the default): the installer creates a certificate for the
 host's names and addresses. Clients need `/etc/snark/tls/cert.pem` (`curl --cacert`,
-`snark --cacert`, or add it to their trust store).
+`snark --cacert`, or add it to their trust store); the site serves it at `/cert.pem`, so a computer
+that does not trust the certificate yet can fetch it with `curl -k -o cert.pem https://host/cert.pem`.
 
 **Let's Encrypt** (`TLS_MODE=letsencrypt`): requires a domain whose DNS is hosted on Cloudflare.
 Validation uses the DNS-01 challenge, so the host does not need to be reachable from the internet,

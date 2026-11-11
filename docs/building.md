@@ -17,6 +17,10 @@ into `client/dist/`, and `snark-top` for the build host into `bin/`. It needs ru
 to generate `THIRD-PARTY-LICENSES`. Run the installer afterwards to publish the binaries. For development, `cargo build`, `cargo test` and `cargo clippy` work as usual
 in `client-rs/`.
 
+`service/site.html` is the page shell the documentation pages are rendered into: `__TITLE__`,
+`__NAV__` and `__BODY__` are filled per request, and `docs/*.md` are read on every request, so a
+`systemctl restart snarkd` publishes documentation edited under `/opt/snark/docs`.
+
 **Testing**: `tests/firewall.sh` checks the firewall rules (isolation, LAN grants, revocation) with
 real connections between network namespaces; it changes nothing on the host and runs without root if
 bubblewrap is installed. `SNARK_TEST_LAN_IP` sets the host's LAN address in the test (private, outside
@@ -32,9 +36,9 @@ trust a VM, and what `snarkd` accepts and keeps in a VM's `/etc/environment`.
 | path | contents |
 |---|---|
 | `config/snark.conf` | configuration template with all settings |
-| `service/snarkd.py` | API daemon |
+| `service/snarkd.py`, `service/site.html` | API daemon, documentation site and its page shell |
 | `scripts/` | image build and per-VM lifecycle scripts (run unprivileged) |
-| `guest/` | files added to the guest image: init script, readiness unit, sshd configuration |
+| `guest/` | files added to the guest image: init script, readiness unit, sshd configuration, variables to seed |
 | `setup/install.sh`, `setup/selftest.sh` | installer and end-to-end test |
 | `setup/net-up.sh`, `setup/net-down.sh` | bridge, tap devices and firewall rules (root) |
 | `setup/egress-apply.sh`, `systemd/snark-egress.service` | applies per-VM LAN grants (root) |
@@ -42,5 +46,6 @@ trust a VM, and what `snarkd` accepts and keeps in a VM's `/etc/environment`.
 | `setup/tls-*.sh`, `setup/cf-*.py` | Let's Encrypt via Cloudflare DNS-01 |
 | `systemd/` | unit files |
 | `client/` | client installer and the bash client served by snarkd |
+| `docs/` | documentation, served on the site (`SNARK_SITE_PORT`) |
 | `client-rs/` | Rust clients and the host monitor |
 | `tests/` | firewall test in network namespaces |

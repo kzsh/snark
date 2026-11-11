@@ -14,11 +14,13 @@ id snark >/dev/null 2>&1 || useradd --system --home-dir /var/lib/snark --shell /
 usermod -aG kvm snark
 
 say "files -> /opt/snark"
-install -d -m 0755 /opt/snark/{bin,scripts,service,guest,setup,client}
+install -d -m 0755 /opt/snark/{bin,scripts,service,guest,setup,client,docs}
 command -v setfacl >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q acl >/dev/null
 install -m 0755 "$SRC"/scripts/*.sh /opt/snark/scripts/
 install -m 0644 "$SRC"/scripts/vm-lib.sh /opt/snark/scripts/
 install -m 0755 "$SRC"/service/snarkd.py /opt/snark/service/
+install -m 0644 "$SRC"/service/site.html /opt/snark/service/
+install -m 0644 "$SRC"/docs/*.md /opt/snark/docs/
 install -m 0644 "$SRC"/guest/* /opt/snark/guest/
 install -m 0755 "$SRC"/setup/*.sh /opt/snark/setup/
 install -m 0755 "$SRC"/setup/cf-dns-upsert.py /opt/snark/setup/
@@ -135,12 +137,21 @@ systemctl restart snark-net.service
 systemctl restart snarkd.service
 
 if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then
-    say "ufw: allowing API port and VM ssh port range"
+    say "ufw: allowing API and site ports and the VM ssh port range"
     ufw allow "$API_PORT/tcp" comment 'snarkd API' >/dev/null
+    [ "${SNARK_SITE_PORT:-443}" = 0 ] || ufw allow "$SNARK_SITE_PORT/tcp" comment 'snark docs' >/dev/null
     ufw allow "$SSH_PORT_BASE:$((SSH_PORT_BASE + SLOT_COUNT - 1))/tcp" comment 'microVM ssh' >/dev/null
 fi
 
 for _ in $(seq 50); do curl -sfk "https://127.0.0.1:$API_PORT/healthz" >/dev/null && break; sleep 0.2; done
+if [ "${SNARK_SITE_PORT:-443}" != 0 ]; then
+    # the daemon binds 443 as an unprivileged user; unreachable means CAP_NET_BIND_SERVICE is missing
+    SITE_UP=0
+    for _ in $(seq 50); do curl -sfk "https://127.0.0.1:$SNARK_SITE_PORT/" >/dev/null && { SITE_UP=1; break; }
+        sleep 0.2
+    done
+    [ "$SITE_UP" = 1 ] || echo "!! site unreachable on port $SNARK_SITE_PORT (CAP_NET_BIND_SERVICE?)"
+fi
 systemctl --no-pager --lines=5 status snarkd.service | sed -n '1,12p'
 
 if [ $SELFTEST = 1 ]; then
@@ -149,6 +160,13 @@ if [ $SELFTEST = 1 ]; then
     chmod 0644 /var/log/snark-selftest.log
 fi
 
+if [ "${SNARK_SITE_PORT:-443}" = 0 ]; then
+    SITE="off (SNARK_SITE_PORT=0); clients install from https://$EXTERNAL_HOST:$API_PORT/install.sh"
+    INSTALL_URL="https://$EXTERNAL_HOST:$API_PORT"
+else
+    SITE="https://$EXTERNAL_HOST  (documentation and client install)"
+    INSTALL_URL="https://$EXTERNAL_HOST"
+fi
 FP=$(openssl x509 -in "$TLS_CERT" -noout -fingerprint -sha256 | cut -d= -f2)
 if [ "${TLS_MODE:-selfsigned}" = letsencrypt ]; then
     TLSMSG="Let's Encrypt ($(openssl x509 -in "$TLS_CERT" -noout -issuer | sed 's/.*CN *= *//'), auto-renewing) - clients need nothing extra"
@@ -162,6 +180,7 @@ API:           https://$EXTERNAL_HOST:$API_PORT
 Token:         sudo cat $TOKEN_FILE      (send as: Authorization: Bearer <token>)
 TLS:           $TLSMSG
 Monitor:       sudo snark-top
-Clients:       curl -fsSL https://$EXTERNAL_HOST:$API_PORT/install.sh | sh   (snark + snark-tui)
+Docs:          $SITE
+Clients:       curl -fsSL $INSTALL_URL/install.sh | sh   (snark + snark-tui)
 VM ssh ports:  $SSH_PORT_BASE-$((SSH_PORT_BASE + SLOT_COUNT - 1)) on $EXTERNAL_HOST
 EOF

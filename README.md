@@ -23,7 +23,7 @@ sudo ./setup/install.sh
 On a client computer:
 
 ```sh
-curl -fsSL https://<host>:8443/install.sh | sh
+curl -fsSL https://<host>/install.sh | sh
 snark login            # paste the token from: sudo cat /etc/snark/api-token
 snark create --name web
 snark ssh web
@@ -38,7 +38,7 @@ snark ssh web
 - [Clients](docs/clients.md): `snark`, `snark-tui`, SSH/scp/rsync, agent, shell completion
 - [Client computers and tokens](docs/client-computers.md)
 - [LAN access](docs/lan-access.md): per-VM grants to LAN addresses
-- [HTTP API](docs/http-api.md)
+- [HTTP API](docs/http-api.md): routes, and what the install site serves
 - [Monitoring](docs/monitoring.md): `snark-top`
 - [Security model](docs/security-model.md) and [Rate limiting](docs/rate-limiting.md)
 - [Operations](docs/operations.md): logs, restarts, uninstall

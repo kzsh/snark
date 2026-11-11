@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # End-to-end test against the running snarkd: create VM (sync), ssh in with strict host key
-# checking, check egress + isolation, test async job flow, delete. No secrets are printed.
+# checking, check egress + isolation, test async job flow, delete, and probe the client install site.
+# No secrets are printed.
 # usage: selftest.sh [token-file]   (default /etc/snark/api-token; needs read access)
 # no `set -e`: a test run must keep going and report every check; failures are counted explicitly
 set -uo pipefail
@@ -11,9 +12,15 @@ if [ "${TLS_MODE:-selfsigned}" = letsencrypt ]; then
     # verify the real public chain + hostname, but connect locally
     U="https://$ACME_DOMAIN:$API_PORT"; TLSOPT=(--resolve "$ACME_DOMAIN:$API_PORT:127.0.0.1")
     [ "${ACME_STAGING:-0}" = 1 ] && TLSOPT+=(-k)
+    S="https://$ACME_DOMAIN"; SOPT=(--resolve "$ACME_DOMAIN:${SNARK_SITE_PORT:-443}:127.0.0.1")
+    [ "${ACME_STAGING:-0}" = 1 ] && SOPT+=(-k)
 else
     U="https://127.0.0.1:$API_PORT"; TLSOPT=(--cacert "$TLS_CERT")
+    S="https://127.0.0.1"; SOPT=(--cacert "$TLS_CERT")
 fi
+SP="${SNARK_SITE_PORT:-443}"        # 0 = the site listener is off
+[ "$SP" = 443 ] || S="$S:$SP"
+[ "$SP" = 0 ] && S=""
 C=(curl -sS "${TLSOPT[@]}" -H "Authorization: Bearer $TOKEN")
 W=$(mktemp -d)
 ok() { echo "PASS: $*"; }; bad() { echo "FAIL: $*"; FAILED=1; }; FAILED=0
@@ -24,6 +31,15 @@ cleanup() {
     rm -rf "$W"
 }
 trap cleanup EXIT
+
+if [ -n "$S" ]; then
+    for p in "" install.sh; do
+        [ "$(curl -s -o /dev/null -w '%{http_code}' "${SOPT[@]}" "$S${p:+/$p}")" = 200 ] &&
+            ok "site: $S${p:+/$p} answers" || bad "site unreachable at $S${p:+/$p}"
+    done
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "${SOPT[@]}" "$S/no-such-page")" = 404 ] &&
+        ok "site: unknown page rejected" || bad "site answers 200 for an unknown page"
+fi
 
 [ "$(curl -s -o /dev/null -w '%{http_code}' "${TLSOPT[@]}" "$U/v1/vms")" = 401 ] && ok "TLS verified (${TLS_MODE:-selfsigned}, $(openssl x509 -in "$TLS_CERT" -noout -text | grep -oE 'NIST CURVE: P-[0-9]+|ED25519' | head -1)); unauthenticated request rejected" || bad "TLS verification or auth check failed"
 

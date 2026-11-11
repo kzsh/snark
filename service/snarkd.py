@@ -5,6 +5,9 @@
 All VM work is done by the shell scripts in ../scripts; this daemon handles auth, the
 job/state machine, slot (IP/port) allocation, long-polling, TTL reaping and persistence.
 
+Listeners: the API on API_PORT; a public site on SNARK_SITE_PORT (443) with the documentation and the
+commands to install the client, no authentication.
+
 API (all /v1 routes need `Authorization: Bearer <token>`):
   GET    /healthz
   GET    /install.sh                      public: client installer (curl -fsSL URL/install.sh | sh)
@@ -34,6 +37,7 @@ sees only the VMs created with it; other VMs answer 404 as if they did not exist
 """
 import hashlib
 import hmac
+import html
 import ipaddress
 import json
 import os
@@ -60,6 +64,11 @@ ENV_PAIR_RE = re.compile(r"^[A-Za-z0-9_]+=")
 GRANT_ID_RE = re.compile(r"^g-[0-9a-f]{8}$")
 CLIENT_ID_RE = re.compile(r"^c-[0-9a-f]{8}$")
 CLIENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+DOCS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+# a markdown line that starts a block ends the paragraph above it
+PARA_BREAK = re.compile(r"^(#|\s*[-*] |\s*\d+\. |\||```)")
+CLIENT_ROUTES = ("install.sh", "snark", "snark.sha256", "snark.sh", "snark.sh.sha256", "dl")
+LICENSES = ("LICENSE", "NOTICE", "THIRD-PARTY-LICENSES")
 ADMIN = {"role": "admin"}
 PORTS_RE = re.compile(r"^([1-9][0-9]{0,4})(?:-([1-9][0-9]{0,4}))?$")
 
@@ -122,6 +131,70 @@ def load_conf(path):
     return conf
 
 
+def md_link(m):
+    """[text](url) -> a link; a link to docs/*.md stays on the site."""
+    text, url = m[1], m[2]
+    if url.endswith(".md"):
+        return f'<a href="/docs/{url[:-3]}">{text}</a>'
+    return f'<a href="{url}" rel="noopener">{text}</a>'
+
+
+def md_inline(md):
+    """The inline markdown the docs use: `code`, **bold**, [text](url)."""
+    s = html.escape(md, quote=False)
+    s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+    s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
+    return re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", md_link, s)
+
+
+def md_html(md):
+    """docs/*.md -> (h1 title, body html). Blocks: headings, paragraphs, both lists, tables, ``` code."""
+    lines, out, i, title = md.splitlines(), [], 0, ""
+    while i < len(lines):
+        ln = lines[i].strip()
+        if not ln:
+            i += 1
+            continue
+        if ln.startswith("```"):
+            j = i + 1
+            while j < len(lines) and not lines[j].startswith("```"):
+                j += 1
+            out.append("<pre><code>" + html.escape("\n".join(lines[i + 1:j]), quote=False)
+                       + "\n</code></pre>")
+            i = j + 1
+            continue
+        if ln.startswith("#"):
+            level, text = len(ln) - len(ln.lstrip("#")), ln.lstrip("#").strip()
+            title = title or (text if level == 1 else "")
+            out.append(f"<h{level}>{md_inline(text)}</h{level}>")
+            i += 1
+            continue
+        if ln.startswith("|"):
+            rows, j = [], i
+            while j < len(lines) and lines[j].lstrip().startswith("|"):
+                rows.append([md_inline(c.strip()) for c in lines[j].strip().strip("|").split("|")])
+                j += 1
+            rows = [r for r in rows if not all(set(c) <= set("-: ") for c in r)]
+            out.append("<table><tr>" + "".join(f"<th>{c}</th>" for c in rows[0]) + "</tr>"
+                       + "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>"
+                                for r in rows[1:]) + "</table>")
+            i = j
+            continue
+        if re.match(r"([-*]|\d+\.) ", ln):
+            items, tag = [], "ol" if ln[0].isdigit() else "ul"
+            while i < len(lines) and re.match(r"\s*(?:[-*]|\d+\.) ", lines[i]):
+                items.append(re.sub(r"^\s*(?:[-*]|\d+\.) ", "", lines[i].rstrip()))
+                i += 1
+            out.append(f"<{tag}>" + "".join(f"<li>{md_inline(x)}</li>" for x in items) + f"</{tag}>")
+            continue
+        j = i + 1
+        while j < len(lines) and lines[j].strip() and not PARA_BREAK.match(lines[j]):
+            j += 1
+        out.append("<p>" + md_inline(" ".join(x.strip() for x in lines[i:j])) + "</p>")
+        i = j
+    return title, "".join(out)
+
+
 class Config:
     def __init__(self, path):
         c = load_conf(path)
@@ -134,9 +207,11 @@ class Config:
         self.images_dir = os.path.join(self.state_dir, "images")
         self.listen = c.get("API_LISTEN", "0.0.0.0")
         self.port = int(c.get("API_PORT", "8443"))
+        self.site_port = int(c.get("SNARK_SITE_PORT", "443"))
         self.token_file = c.get("TOKEN_FILE", "/etc/snark/api-token")
         self.tls_cert = c.get("TLS_CERT", "")
         self.tls_key = c.get("TLS_KEY", "")
+        self.tls_mode = c.get("TLS_MODE", "selfsigned")
         self.external_host = c.get("EXTERNAL_HOST") or "127.0.0.1"
         self.subnet_prefix = c.get("SUBNET_PREFIX", "172.30.0")
         self.slot_count = int(c.get("SLOT_COUNT", "64"))
@@ -174,14 +249,14 @@ class ApiError(Exception):
 
 
 class RateLimiter:
-    """Per-client-IP protections for the API.
+    """Per-client-IP protections for both listeners.
 
     * failed auth: after AUTH_FAIL_LIMIT failures within AUTH_FAIL_WINDOW, further *invalid* requests
       from that IP get 429 without a token check. Requests carrying a valid (admin or client) token are never blocked
       by failures (other agents behind the same NAT must keep working); with a 256-bit token this
       limiter is about noise/CPU, not guessability.
-    * request budget: token bucket per IP (REQ_RATE_PER_SEC, burst REQ_BURST) for authenticated calls.
-      Long-polls (?wait=) count once, so polling agents should use them.
+    * request budget: token bucket per IP (REQ_RATE_PER_SEC, burst REQ_BURST) over authenticated calls
+      and client downloads. Long-polls (?wait=) count once, so polling agents should use them.
     * concurrent connections: per IP and total (long-polls hold a connection + thread).
     """
 
@@ -983,11 +1058,19 @@ class Manager:
     URL_SLOT_LEN = 256
     _dist_cache = {}
 
-    def server_url(self):
+    def host_name(self):
         host = self.cfg.external_host
         if not re.fullmatch(r"[A-Za-z0-9.:\[\]-]+", host):
             raise ApiError(500, "EXTERNAL_HOST has unexpected characters")
-        return f"https://{host}:{self.cfg.port}"
+        return host
+
+    def server_url(self):
+        return f"https://{self.host_name()}:{self.cfg.port}"
+
+    def site_url(self):
+        """Where clients install from; portless unless the site listens on a non-standard port."""
+        port = self.cfg.site_port
+        return f"https://{self.host_name()}" + (f":{port}" if port not in (80, 443) else "")
 
     def client_text(self, name):
         """install.sh / snark.sh with this server's URL substituted."""
@@ -1022,6 +1105,67 @@ class Manager:
             data = data[:start] + url + b"\0" * (room - len(url)) + data[start + room:]
         self._dist_cache[key] = (mtime, data)
         return data
+
+    # ---------- documentation and client install site (public, no secrets) ----------
+    def site_page(self, title, body, here=""):
+        """service/site.html filled with this page's title, nav and body."""
+        with open(os.path.join(self.cfg.home, "service", "site.html")) as f:
+            shell = f.read()
+        nav = f'<a href="/"{" class=on" if not here else ""}>snark</a>' \
+              f'<a href="/docs"{" class=on" if here else ""}>documentation</a>'
+        return shell.replace("__TITLE__", title).replace("__NAV__", nav).replace("__BODY__", body)
+
+    def docs_index(self):
+        """[(name, h1 title)] for every docs/*.md on this server."""
+        d = os.path.join(self.cfg.home, "docs")
+        out = []
+        for name in sorted(os.listdir(d)):
+            if name.endswith(".md"):
+                with open(os.path.join(d, name)) as f:
+                    out.append((name[:-3], md_html(f.read())[0]))
+        return out
+
+    def docs_page(self):
+        lis = "".join(f'<li><a href="/{n}">{t}</a></li>' for n, t in self.docs_index())
+        return self.site_page("documentation", f"<h1>Documentation</h1><ul>{lis}</ul>", "docs")
+
+    def doc_page(self, name):
+        """docs/<name>.md as a site page."""
+        try:
+            with open(os.path.join(self.cfg.home, "docs", name + ".md")) as f:
+                title, body = md_html(f.read())
+        except FileNotFoundError:
+            raise ApiError(404, "no such page")
+        return self.site_page(f"{title} · snark", body, name)
+
+    def site_home(self):
+        cfg = self.cfg
+        cmds = "\n".join((f"curl -fsSL {self.site_url()}/install.sh | sh   # snark + snark-tui -> ~/.local/bin",
+                         "snark login            # paste the admin token",
+                         "snark create --name web",
+                         "snark ssh web"))
+        if cfg.tls_mode == "letsencrypt":
+            tls = "<li>TLS: a publicly trusted certificate; clients need nothing extra</li>"
+        else:
+            tls = "<li>TLS: self-signed; give clients <a href=\"/cert.pem\">cert.pem</a> and make them use " \
+                  "<code>curl --cacert cert.pem</code> and <code>snark --cacert cert.pem</code></li>"
+        docs = "".join(f'<li><a href="/{n}">{t}</a></li>' for n, t in self.docs_index())
+        return f"""
+<h1>snark</h1>
+<p>Debian 13 microVMs on this host, created through an HTTPS API and reached over SSH with a key pair
+the service generates for each one.</p>
+<h2>Install the client</h2>
+<pre><code>{cmds}</code></pre>
+<ul>
+<li>API: <a href="{self.server_url()}">{self.server_url()}</a></li>
+<li>Admin token: <code>{cfg.token_file}</code> on this host, sent as
+<code>Authorization: Bearer &lt;token&gt;</code></li>
+{tls}
+<li>VM ssh: ports {cfg.ssh_port_base}-{cfg.ssh_port_base + cfg.slot_count - 1}</li>
+</ul>
+<h2>Documentation</h2>
+<ul>{docs}</ul>
+"""
 
     def console(self, vid):
         self.get(vid)
@@ -1074,8 +1218,9 @@ class Manager:
                 log("housekeeping error: " + traceback.format_exc())
 
 
-def make_handler(mgr, expected_auth, limiter):
-    class Handler(BaseHTTPRequestHandler):
+def http_base(mgr, limiter):
+    """Handler methods both listeners share: responses, client distribution, rate limiting."""
+    class Base(BaseHTTPRequestHandler):
         server_version = "snarkd/1.0"
         protocol_version = "HTTP/1.1"
         timeout = 120
@@ -1092,10 +1237,10 @@ def make_handler(mgr, expected_auth, limiter):
             self.end_headers()
             self.wfile.write(body)
 
-        def send_text(self, status, text):
+        def send_text(self, status, text, ctype="text/plain; charset=utf-8"):
             body = text.encode()
             self.send_response(status)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1109,7 +1254,29 @@ def make_handler(mgr, expected_auth, limiter):
             self.end_headers()
             self.wfile.write(data)
 
+        def send_file(self, status, path, ctype, filename=None):
+            try:
+                with open(path, "rb") as f:
+                    return self.send_bytes(status, f.read(), ctype, filename)
+            except FileNotFoundError:
+                raise ApiError(404, "not available on this server")
+
+        def too_many(self, retry_after, why):
+            body = (json.dumps({"error": f"rate limited: {why}", "retry_after": retry_after}) + "\n").encode()
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Retry-After", str(retry_after))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def send_html(self, status, text):
+            self.send_text(status, text, "text/html; charset=utf-8")
+
         def serve_client(self, parts):
+            wait_s = limiter.take(self.client_address[0])
+            if wait_s:
+                return self.too_many(wait_s, "request rate")
             sha = lambda b: hashlib.sha256(b).hexdigest()
             if parts == ["install.sh"]:
                 return self.send_bytes(200, mgr.client_text("install.sh"), "text/x-shellscript; charset=utf-8")
@@ -1120,6 +1287,9 @@ def make_handler(mgr, expected_auth, limiter):
                 return self.send_bytes(200, data, "text/x-shellscript; charset=utf-8", "snark")
             if parts in (["snark"], ["snark.sha256"]):  # shorthand: linux x86_64 cli
                 parts = ["dl", "linux-x86_64", parts[0]]
+            if len(parts) == 2 and parts[0] == "dl" and parts[1] in LICENSES:
+                return self.send_file(200, os.path.join(mgr.cfg.home, "client", "dist", parts[1]),
+                                     "text/plain; charset=utf-8")
             if parts == ["dl"]:
                 idx = {}
                 for p in mgr.PLATFORMS:
@@ -1130,13 +1300,6 @@ def make_handler(mgr, expected_auth, limiter):
                             pass
                 return self.send_json(200, {"install": f"curl -fsSL {mgr.server_url()}/install.sh | sh",
                                             "platforms": idx})
-            if len(parts) == 2 and parts[0] == "dl" and parts[1] in ("LICENSE", "NOTICE", "THIRD-PARTY-LICENSES"):
-                path = os.path.join(mgr.cfg.home, "client", "dist", parts[1])
-                try:
-                    with open(path, "rb") as f:
-                        return self.send_bytes(200, f.read(), "text/plain; charset=utf-8")
-                except FileNotFoundError:
-                    raise ApiError(404, "not available on this server")
             if len(parts) == 3 and parts[0] == "dl":
                 plat, name = parts[1], parts[2]
                 want_sha = name.endswith(".sha256")
@@ -1146,6 +1309,21 @@ def make_handler(mgr, expected_auth, limiter):
                 return self.send_bytes(200, data, "application/octet-stream", name)
             raise ApiError(404, "not found")
 
+        def do_GET(self):
+            self.dispatch("GET")
+
+        def do_POST(self):
+            self.dispatch("POST")
+
+        def do_DELETE(self):
+            self.dispatch("DELETE")
+    return Base
+
+
+def make_handler(mgr, expected_auth, limiter):
+    Base = http_base(mgr, limiter)
+
+    class Handler(Base):
         def principal(self):
             """ADMIN, {"role": "client", "client": {...}}, or None (invalid token)."""
             got = self.headers.get("Authorization", "")
@@ -1160,15 +1338,6 @@ def make_handler(mgr, expected_auth, limiter):
         def require_admin(self, who):
             if who["role"] != "admin":
                 raise ApiError(403, "this needs the admin token")
-
-        def too_many(self, retry_after, why):
-            body = (json.dumps({"error": f"rate limited: {why}", "retry_after": retry_after}) + "\n").encode()
-            self.send_response(429)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Retry-After", str(retry_after))
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
 
         def body(self):
             n = int(self.headers.get("Content-Length") or 0)
@@ -1193,10 +1362,7 @@ def make_handler(mgr, expected_auth, limiter):
             try:
                 if parts == ["healthz"] and method == "GET":
                     return self.send_json(200, {"ok": True})
-                if method == "GET" and parts and (parts[0] in ("install.sh", "snark", "snark.sha256", "snark.sh", "snark.sh.sha256", "dl")):
-                    wait_s = limiter.take(self.client_address[0])
-                    if wait_s:
-                        return self.too_many(wait_s, "request rate")
+                if method == "GET" and parts and parts[0] in CLIENT_ROUTES:
                     return self.serve_client(parts)
                 ip = self.client_address[0]
                 who = self.principal()
@@ -1298,32 +1464,43 @@ def make_handler(mgr, expected_auth, limiter):
                 log("handler error: " + traceback.format_exc())
                 return self.send_json(500, {"error": f"internal error: {e}"})
 
-        def do_GET(self):
-            self.dispatch("GET")
-
-        def do_POST(self):
-            self.dispatch("POST")
-
-        def do_DELETE(self):
-            self.dispatch("DELETE")
-
     return Handler
 
 
-def main():
-    cfg = Config(os.environ.get("SNARK_CONF", "/etc/snark/snark.conf"))
-    with open(cfg.token_file) as f:
-        token = f.read().strip()
-    if len(token) < 32:
-        sys.exit("api token too short (need >= 32 chars; generate with: openssl rand -hex 32)")
-    expected = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+def make_site_handler(mgr, limiter):
+    """Public site: documentation, install commands and the client binaries, no authentication."""
+    Base = http_base(mgr, limiter)
 
-    mgr = Manager(cfg)
-    mgr.load()
-    threading.Thread(target=mgr.housekeeping, daemon=True).start()
+    class Site(Base):
+        def dispatch(self, method):
+            parts = [p for p in urlparse(self.path).path.split("/") if p]
+            try:
+                if method != "GET":
+                    raise ApiError(405, "use GET")
+                if not parts:
+                    return self.send_html(200, mgr.site_page("snark", mgr.site_home()))
+                if parts[0] == "docs":
+                    if len(parts) == 1:
+                        return self.send_html(200, mgr.docs_page())
+                    if len(parts) == 2 and DOCS_RE.match(parts[1]):
+                        return self.send_html(200, mgr.doc_page(parts[1]))
+                    raise ApiError(404, "no such page")
+                if parts == ["cert.pem"]:
+                    return self.send_file(200, mgr.cfg.tls_cert, "application/x-pem-file", "cert.pem")
+                if parts[0] in CLIENT_ROUTES:
+                    return self.serve_client(parts)
+                raise ApiError(404, "not found")
+            except ApiError as e:
+                return self.send_text(e.status, e.message)
+            except Exception:
+                log("site handler error: " + traceback.format_exc())
+                return self.send_text(500, "internal error")
 
-    limiter = RateLimiter(cfg)
+    return Site
 
+
+def make_server(cfg, addr, handler, limiter):
+    """HTTP(S) server bounded by the limiter's connection caps; returns (server, tls context)."""
     class Server(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
@@ -1341,26 +1518,54 @@ def main():
             finally:
                 limiter.conn_close(client_address[0])
 
+    srv = Server(addr, handler)
+    if not (cfg.tls_cert and cfg.tls_key and os.path.exists(cfg.tls_cert)):
+        return srv, None
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cfg.tls_cert, cfg.tls_key)
+    # handshake happens lazily in the per-connection thread, not in the accept loop
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+    return srv, ctx
+
+
+def main():
+    cfg = Config(os.environ.get("SNARK_CONF", "/etc/snark/snark.conf"))
+    with open(cfg.token_file) as f:
+        token = f.read().strip()
+    if len(token) < 32:
+        sys.exit("api token too short (need >= 32 chars; generate with: openssl rand -hex 32)")
+    expected = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+
+    mgr = Manager(cfg)
+    mgr.load()
+    threading.Thread(target=mgr.housekeeping, daemon=True).start()
+
+    limiter = RateLimiter(cfg)
+
+    srv, api_ctx = make_server(cfg, (cfg.listen, cfg.port), make_handler(mgr, expected, limiter), limiter)
+    site_ctx = None
+    if cfg.site_port:
+        site, site_ctx = make_server(cfg, (cfg.listen, cfg.site_port),
+                                      make_site_handler(mgr, limiter), limiter)
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+
     def prune_loop():
         while True:
             time.sleep(60)
             limiter.prune()
     threading.Thread(target=prune_loop, daemon=True).start()
 
-    srv = Server((cfg.listen, cfg.port), make_handler(mgr, expected, limiter))
     scheme = "http"
-    if cfg.tls_cert and cfg.tls_key and os.path.exists(cfg.tls_cert):
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.load_cert_chain(cfg.tls_cert, cfg.tls_key)
-        # handshake happens lazily in the per-connection thread, not in the accept loop
-        srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+    contexts = [c for c in (api_ctx, site_ctx) if c]
+    if contexts:
         scheme = "https"
 
         def reload_cert(*_):
             # new connections pick up the reloaded chain; used by the ACME renewal hook
             try:
-                ctx.load_cert_chain(cfg.tls_cert, cfg.tls_key)
+                for ctx in contexts:
+                    ctx.load_cert_chain(cfg.tls_cert, cfg.tls_key)
                 log("SIGHUP: reloaded TLS certificate")
             except Exception as e:
                 log(f"SIGHUP: TLS reload failed, keeping old cert: {e}")
@@ -1369,6 +1574,8 @@ def main():
         log("WARNING: TLS disabled - tokens and private keys travel in cleartext")
     signal.signal(signal.SIGTERM, lambda *a: (log("SIGTERM, exiting (VMs keep running)"), os._exit(0)))
     log(f"snarkd listening on {scheme}://{cfg.listen}:{cfg.port} ({len(mgr.images())} images, {cfg.slot_count} slots)")
+    if cfg.site_port:
+        log(f"snarkd site on {scheme}://{cfg.listen}:{cfg.site_port} (documentation, client install)")
     srv.serve_forever()
 
 

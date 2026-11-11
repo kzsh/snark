@@ -75,14 +75,16 @@ iptables -A SNARK-IN -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 iptables -A SNARK-IN -j DROP
 iptables -I INPUT 1 -i "$BRIDGE" -j SNARK-IN
 
-# API flood ceiling (never applies to loopback)
+# API and site flood ceiling (never applies to loopback)
+PORTS="$API_PORT"
+[ "${SNARK_SITE_PORT:-443}" = 0 ] || PORTS="$API_PORT,$SNARK_SITE_PORT"
 iptables -N SNARK-API
 if [ "${NET_API_NEWCONN_PER_MIN:-0}" -gt 0 ]; then
-    iptables -A SNARK-API -p tcp --dport "$API_PORT" -m conntrack --ctstate NEW \
+    iptables -A SNARK-API -p tcp -m multiport --dports "$PORTS" -m conntrack --ctstate NEW \
         -m hashlimit --hashlimit-name snark-api --hashlimit-mode srcip \
         --hashlimit-above "$NET_API_NEWCONN_PER_MIN/minute" --hashlimit-burst "$NET_API_NEWCONN_PER_MIN" -j DROP
 fi
-iptables -I INPUT 1 ! -i lo -p tcp --dport "$API_PORT" -j SNARK-API
+iptables -I INPUT 1 ! -i lo -p tcp -m multiport --dports "$PORTS" -j SNARK-API
 
 # --- nat -----------------------------------------------------------------------
 iptables -t nat -N SNARK-DNAT
