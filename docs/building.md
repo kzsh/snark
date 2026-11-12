@@ -29,7 +29,9 @@ the VM subnet), e.g. `SNARK_TEST_LAN_IP=192.168.77.10 tests/firewall.sh`; with s
 installed service, including a LAN grant to the default gateway. It only deletes VMs it created (and leftovers from interrupted runs, which it recognises
 by names starting with `selftest`). `tests/env.sh` checks the per-VM variables without starting
 anything: what `snark` writes into a disk image it has not mounted, what ssh needs before it will
-trust a VM, and what `snarkd` accepts and keeps in a VM's `/etc/environment`.
+trust a VM, and what `snarkd` accepts and keeps in a VM's `/etc/environment`. `tests/daemon/config.py`
+checks the states `snarkd` lets a VM move through, with and without the jailer; it imports the daemon
+and starts no VM.
 
 ## Repository layout
 
@@ -48,4 +50,4 @@ trust a VM, and what `snarkd` accepts and keeps in a VM's `/etc/environment`.
 | `client/` | client installer and the bash client served by snarkd |
 | `docs/` | documentation, served on the site (`SNARK_SITE_PORT`) |
 | `client-rs/` | Rust clients and the host monitor |
-| `tests/` | firewall test in network namespaces |
+| `tests/` | unit tests and the firewall test in network namespaces |

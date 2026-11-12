@@ -204,6 +204,7 @@ class Config:
         self.scripts = os.path.join(self.home, "scripts")
         self.state_dir = c.get("STATE_DIR", "/var/lib/snark")
         self.vms_dir = os.path.join(self.state_dir, "vms")
+        self.jail_dir = os.path.join(self.state_dir, "jail", "firecracker")
         self.images_dir = os.path.join(self.state_dir, "images")
         self.listen = c.get("API_LISTEN", "0.0.0.0")
         self.port = int(c.get("API_PORT", "8443"))
@@ -431,6 +432,17 @@ class Manager:
     # ---------- persistence ----------
     def vm_dir(self, vid):
         return os.path.join(self.cfg.vms_dir, vid)
+
+    def run_dir(self, vid):
+        """Where the vm-*.sh scripts keep a VM's firecracker files: the jail root when jailed."""
+        if self.cfg.use_jailer:
+            return os.path.join(self.cfg.jail_dir, vid, "root")
+        return self.vm_dir(vid)
+
+    def has_config(self, vid):
+        """True once vm-create.sh has written the VM's firecracker config: what marks a VM as one
+        snark can start again."""
+        return os.path.exists(os.path.join(self.run_dir(vid), "vm.json"))
 
     def save(self, vm):
         d = self.vm_dir(vm["id"])
@@ -720,7 +732,7 @@ class Manager:
         vm = self.get(vid)
         if vm["status"] in TRANSITIONAL:
             raise ApiError(409, f"cannot change the environment while {vm['status']}")
-        if vm["status"] != "running" and not os.path.exists(os.path.join(self.vm_dir(vid), "vm.json")):
+        if vm["status"] != "running" and not self.has_config(vid):
             raise ApiError(409, f"no disk image to change for {vid}")
         with self.cond:
             d = self.vm_dir(vid)
@@ -770,7 +782,7 @@ class Manager:
         with self.cond:
             if vm["status"] == "running":
                 return vm
-            if vm["status"] not in ("stopped", "failed") or not os.path.exists(os.path.join(self.vm_dir(vid), "vm.json")):
+            if vm["status"] not in ("stopped", "failed") or not self.has_config(vid):
                 raise ApiError(409, f"cannot start vm in state {vm['status']}")
             self.update(vm, status="starting", desired="running", error=None)
         self.submit(self._run_op, vm, "vm-start.sh", "running")
