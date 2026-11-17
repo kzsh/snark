@@ -6,6 +6,9 @@
 - **Restarts**: restarting snarkd does not affect running VMs. Stopping a `snark@<id>` unit shuts
   the guest down (Ctrl-Alt-Del, then a kill after `STOP_GRACE_SECONDS`); this also happens on host
   shutdown.
+- **Outside changes**: `systemctl start` or `stop snark@<id>.service` moves that VM's status within
+  5 s: a unit started outside snarkd reports running, one stopped outside it reports stopped. A guest
+  that powers itself off reports stopped too.
 - **Reaching VMs from elsewhere**: clients connect to `EXTERNAL_HOST` on the API port and on ports
   `SSH_PORT_BASE` to `SSH_PORT_BASE + SLOT_COUNT - 1`. For access from outside a NAT, forward those
   ports and set `EXTERNAL_HOST` to the public name.

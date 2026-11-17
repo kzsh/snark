@@ -1195,6 +1195,21 @@ the service generates for each one.</p>
         return "\n".join(out)
 
     # ---------- background ----------
+    def reconcile(self):
+        """Adopt what systemd and the process table say about each VM, so that a unit someone
+        started or stopped with systemctl, and a guest that powered itself off, reach snark's own
+        idea of that VM within one housekeeping tick."""
+        alive = self.alive_set()
+        with self.lock:
+            vms = list(self.vms.values())
+        for vm in vms:
+            if vm["status"] == "running" and vm["id"] not in alive and not self.pid_alive(vm["id"]):
+                log(f"{vm['id']}: firecracker exited (guest shutdown/reboot or crash)")
+                self.update(vm, status="stopped", desired="stopped")
+            elif vm["status"] in ("stopped", "failed") and vm["id"] in alive:
+                log(f"{vm['id']}: started outside snark")
+                self.update(vm, status="running", desired="running", ready_at=time.time(), error=None)
+
     def housekeeping(self):
         while True:
             time.sleep(5)
@@ -1218,14 +1233,11 @@ the service generates for each one.</p>
                         except Exception as e:
                             self.egress_retry_at = time.monotonic() + 60
                             log(f"egress apply failed (retrying in 60s): {e}")
-                alive = self.alive_set() if any(v["status"] == "running" for v in vms) else set()
                 for vm in vms:
                     if vm.get("expires_at") and now > vm["expires_at"] and vm["status"] != "deleting":
                         log(f"{vm['id']}: ttl expired")
                         self.delete(vm["id"])
-                    elif vm["status"] == "running" and vm["id"] not in alive and not self.pid_alive(vm["id"]):
-                        log(f"{vm['id']}: firecracker exited (guest shutdown/reboot or crash)")
-                        self.update(vm, status="stopped", desired="stopped")
+                self.reconcile()
             except Exception:
                 log("housekeeping error: " + traceback.format_exc())
 
