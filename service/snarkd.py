@@ -771,8 +771,15 @@ class Manager:
         try:
             self.run_script(vm, script)
         except Exception as e:
-            if vm["status"] != "deleting":
-                self.update(vm, status="failed" if final == "running" else "stopped", error=str(e))
+            if vm["status"] == "deleting":
+                return
+            if final == "running":
+                # a start that died partway (no memory, no disk space) can leave the unit active,
+                # and snarkd can stop a VM it believes has stopped: take it down now
+                self.kill_fc(vm["id"])
+                self.update(vm, status="failed", error=str(e))
+            else:
+                self.update(vm, status="stopped", error=str(e))
             return
         if vm["status"] != "deleting":
             self.update(vm, status=final, error=None, **({"ready_at": time.time()} if final == "running" else {}))
@@ -793,7 +800,7 @@ class Manager:
         with self.cond:
             if vm["status"] == "stopped":
                 return vm
-            if vm["status"] != "running":
+            if vm["status"] not in ("running", "failed"):
                 raise ApiError(409, f"cannot stop vm in state {vm['status']}")
             self.update(vm, status="stopping", desired="stopped")
         self.submit(self._run_op, vm, "vm-stop.sh", "stopped")

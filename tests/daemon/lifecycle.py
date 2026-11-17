@@ -84,6 +84,33 @@ class Startable(Snarkd):
         self.assertEqual(e.exception.status, 409)
 
 
+class AfterAFailedStart(Snarkd):
+    """Out of memory or disk space during a start: the VM is left failed, and snarkd must still
+    be able to bring it down again."""
+
+    def test_a_vm_that_failed_to_start_can_still_be_stopped(self):
+        mgr = self.daemon(1, status="failed", error="vm-start.sh exit 1: ERROR: failed to start")
+        ops = []
+        mgr.submit = lambda fn, *a: fn(*a)
+        mgr._run_op = lambda vm, script, final: ops.append(script)
+        mgr.stop(VID)
+        self.assertEqual(ops, ["vm-stop.sh"])
+        self.assertEqual(mgr.vms[VID]["status"], "stopping")
+
+    def test_a_vm_that_failed_to_start_leaves_nothing_running_behind_it(self):
+        mgr = self.daemon(1, status="starting")
+        killed = []
+        mgr.kill_fc = lambda vid: killed.append(vid)
+
+        def no_memory(vm, script):
+            raise RuntimeError("vm-start.sh exit 1: ERROR: could not allocate guest memory")
+
+        mgr.run_script = no_memory
+        mgr._run_op(mgr.vms[VID], "vm-start.sh", "running")
+        self.assertEqual(killed, [VID])
+        self.assertEqual(mgr.vms[VID]["status"], "failed")
+
+
 class Reconciled(Snarkd):
     def setUp(self):
         super().setUp()
