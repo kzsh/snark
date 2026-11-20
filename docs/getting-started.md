@@ -21,11 +21,14 @@ Clients only need network access to the API and site ports and to the SSH port r
 ## Install the server
 
 ```sh
-git clone https://github.com/kzsh/snark.git
-cd snark
-sudo ./setup/install.sh
+curl -fsSL https://raw.githubusercontent.com/kzsh/snark/main/install.sh | sh
 sudo cat /etc/snark/api-token
 ```
+
+That clones the repository, asks where the checkout goes (default `/usr/local/src/snark`; answer `n`
+or a path, or set `SNARK_SRC` to skip the question, which a non-interactive run needs), and runs
+`setup/install.sh` from it with sudo. With a checkout you already have, run that script directly:
+`sudo ./setup/install.sh`.
 
 The installer:
 

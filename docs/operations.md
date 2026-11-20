@@ -17,6 +17,7 @@
 - **Uninstall**: `sudo /opt/snark/setup/uninstall.sh` (or `setup/uninstall.sh` from the checkout)
   deletes all VMs and their disks, stops and removes the services, firewall rules, bridge, polkit
   rule, the installer's ufw rules and the Let's Encrypt certificate, then `/opt/snark`,
-  `/etc/snark`, `STATE_DIR` and the `snark` user. It asks first; `--yes` skips the question. Clients
-  remove `~/.local/bin/snark{,-tui}`, `~/.config/snark` and `~/.local/share/snark`
-  (after `snark agent uninstall` if they installed the agent service).
+  `/etc/snark`, `STATE_DIR` and the `snark` user. It asks first; `--yes` skips the question. The
+  checkout is left where it is: `sudo rm -rf /usr/local/src/snark`, or wherever `SNARK_SRC` pointed.
+  Clients remove `~/.local/bin/snark{,-tui}`, `~/.config/snark` and `~/.local/share/snark` (after
+  `snark agent uninstall` if they installed the agent service).
