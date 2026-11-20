@@ -183,4 +183,5 @@ Monitor:       sudo snark-top
 Docs:          $SITE
 Clients:       curl -fsSL $INSTALL_URL/install.sh | sh   (snark + snark-tui)
 VM ssh ports:  $SSH_PORT_BASE-$((SSH_PORT_BASE + SLOT_COUNT - 1)) on $EXTERNAL_HOST
+Uninstall:     sudo /opt/snark/setup/uninstall.sh && sudo rm -rf $SRC
 EOF
