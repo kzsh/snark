@@ -39,6 +39,7 @@ snark agent install [--lifetime 8h] | uninstall     # run the agent as a systemd
 snark ssh-config [<vm>]
 snark console <vm>
 snark start|stop <vm>
+snark generalize <vm> [--keep-user]   # strip for imaging, then stop
 snark allow <vm> IP:PORT[-PORT][/udp]... [--ttl 2h] [--note TEXT]  # prompts for targets if none given
 snark revoke <vm> <grant-id|IP:PORT[/udp]>... | --all
 snark grants <vm>

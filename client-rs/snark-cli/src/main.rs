@@ -13,7 +13,7 @@ use snark_core::{
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 #[derive(Parser)]
 #[command(
@@ -118,6 +118,19 @@ enum Cmd {
         #[arg(add = vm_candidates())]
         vm: String,
         #[arg(long, default_value_t = 60)]
+        wait: u64,
+    },
+    /// Strip a VM for use as an image: snark state, the login user (unless --keep-user), host
+    /// identity, caches, logs and history; zero free space; then stop it. Its disk is then ready
+    /// to copy into the server's images directory
+    Generalize {
+        #[arg(add = vm_candidates())]
+        vm: String,
+        /// Keep the login user and home directory (for tools installed under ~); only its
+        /// authorized_keys is removed
+        #[arg(long)]
+        keep_user: bool,
+        #[arg(long, default_value_t = 120)]
         wait: u64,
     },
     /// Delete a VM and its local cached credentials
@@ -898,6 +911,57 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 print_json(&json!({"vm": v}))
             } else {
                 println!("{} {}", v.id, v.status)
+            }
+        }
+        Cmd::Generalize {
+            vm,
+            keep_user,
+            wait,
+        } => {
+            let c = cached_or_fetch(g, &vm, 300)?;
+            // the name is spliced into the script below
+            if c.user.is_empty()
+                || !c
+                    .user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(Error::msg(format!("unexpected guest user {:?}", c.user)));
+            }
+            cache::agent_ensure(std::slice::from_ref(&c));
+            let script = format!(
+                "set -eu\nGUEST_USER={}\nKEEP_USER={}\n{}\n{}",
+                c.user,
+                u8::from(keep_user),
+                include_str!("generalize/snark.sh"),
+                include_str!("generalize/general.sh"),
+            );
+            let cmd = ["sudo", "sh", "-s"].map(String::from);
+            let mut child = Command::new("ssh")
+                .args(cache::ssh_args(&c, &[], &cmd))
+                .stdin(Stdio::piped())
+                .spawn()
+                .map_err(|e| Error::msg(format!("cannot run ssh: {e}")))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(script.as_bytes())?;
+            }
+            let st = child.wait()?;
+            if !st.success() {
+                return Err(Error::msg(format!(
+                    "generalize script failed in {} ({st}); VM left running",
+                    c.vm_id
+                )));
+            }
+            let api = api(g)?;
+            api.stop(&c.vm_id)?;
+            let v = api.get(&c.vm_id, wait)?;
+            // host keys and authorized_keys are gone; credentials are refetched if it is started again
+            cache::remove(&c.vm_id)?;
+            if g.json {
+                print_json(&json!({"vm": v}));
+            } else {
+                println!("{} {}", v.id, v.status);
+                println!("its rootfs.ext4 on the server can now be copied into the images directory");
             }
         }
         Cmd::Delete { vms } => {
