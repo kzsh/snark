@@ -9,13 +9,43 @@ STATE_DIR=$PWD/build SNARK_CONF=/dev/null scripts/build-image.sh debian-13
 The installer uses `build/images/<image>` if present instead of building again.
 
 **Rust binaries**: `client-rs/build-dist.sh` builds `snark` and `snark-tui` for all client platforms
-into `client/dist/`, and `snark-top` for the build host into `bin/`. It needs rustup with the
-`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and
-`x86_64-apple-darwin` targets, [zig](https://ziglang.org/) and
-[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), and
-[cargo-about](https://github.com/EmbarkStudios/cargo-about) (`cargo install cargo-about --features cli`)
-to generate `THIRD-PARTY-LICENSES`. Run the installer afterwards to publish the binaries. For development, `cargo build`, `cargo test` and `cargo clippy` work as usual
+into `client/dist/`, and `snark-top` for the build host into `bin/`. Run the installer afterwards to
+publish the binaries. For development, `cargo build`, `cargo test` and `cargo clippy` work as usual
 in `client-rs/`.
+
+`client/dist/` is a build output and is not in the clone, so a server installed from git has none:
+its `/install.sh` and `/dl` routes answer `snark for linux-x86_64 is not available on this server`
+until you build them and copy them to `/opt/snark/client/dist` by re-running `setup/install.sh`.
+`snarkd` reads the binaries per request and caches on file mtime, so it needs no restart.
+
+Toolchain for `build-dist.sh`, on the build machine:
+
+```sh
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+                  aarch64-apple-darwin x86_64-apple-darwin
+cargo install --locked cargo-zigbuild
+cargo install cargo-about --features cli     # generates THIRD-PARTY-LICENSES
+zig=0.17.1                                   # current release: ziglang.org/download/index.json
+url=https://ziglang.org/download/$zig/zig-x86_64-linux-$zig.tar.xz
+curl -fsSLo /tmp/zig.tar.xz "$url"
+curl -fsSLo /tmp/zig.json https://ziglang.org/download/index.json
+python3 - /tmp/zig.json "$zig" <<'PY' > /tmp/zig.sum
+import json, sys
+v = json.load(open(sys.argv[1]))[sys.argv[2]]["x86_64-linux"]
+print(v["shasum"], " /tmp/zig.tar.xz")
+PY
+sha256sum -c /tmp/zig.sum
+mkdir -p ~/.local/opt && tar -xJf /tmp/zig.tar.xz -C ~/.local/opt
+ln -sfn ~/.local/opt/zig-x86_64-linux-$zig ~/.local/opt/zig
+~/.local/opt/zig/zig version
+```
+
+`build-dist.sh` puts `~/.local/opt/zig` first on its `PATH`, which is where the symlink lands.
+Install zig wherever you prefer if you export that directory instead. The two musl targets link from
+zig alone; the Apple targets need a macOS SDK, which the
+cargo-zigbuild [images](https://github.com/rust-cross/cargo-zigbuild) ship and a plain Linux host
+does not. `build-dist.sh` skips any platform it cannot build, names it and the `rustup target add`
+command it needs, and lists what it built at the end; only a run with no platform at all fails.
 
 `service/site.html` is the page shell the documentation pages are rendered into: `__TITLE__`,
 `__NAV__` and `__BODY__` are filled per request, and `docs/*.md` are read on every request, so a
