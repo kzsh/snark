@@ -789,8 +789,10 @@ class Manager:
         with self.cond:
             if vm["status"] == "running":
                 return vm
-            if vm["status"] not in ("stopped", "failed") or not self.has_config(vid):
+            if vm["status"] not in ("stopped", "failed"):
                 raise ApiError(409, f"cannot start vm in state {vm['status']}")
+            if not self.has_config(vid):
+                raise ApiError(409, f"no disk image to start for {vid}")
             self.update(vm, status="starting", desired="running", error=None)
         self.submit(self._run_op, vm, "vm-start.sh", "running")
         return vm

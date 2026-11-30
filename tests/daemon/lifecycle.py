@@ -82,6 +82,18 @@ class Startable(Snarkd):
         with self.assertRaises(snarkd.ApiError) as e:
             mgr.start(VID)
         self.assertEqual(e.exception.status, 409)
+        self.assertNotIn("stopped", e.exception.message)  # the vm is stopped: its state is not the problem
+
+    def test_a_stopped_vm_can_be_started_again(self):
+        mgr = self.daemon(1, status="running")
+        d = os.path.join(mgr.cfg.state_dir, "jail/firecracker", VID, "root")
+        os.makedirs(d, exist_ok=True)
+        open(os.path.join(d, "vm.json"), "w").close()
+        mgr.submit = lambda fn, *a: fn(*a)  # run jobs inline
+        mgr.run_script = lambda vm, script: None
+        mgr.stop(VID)  # runs inline: the vm is stopped
+        mgr.start(VID)
+        self.assertEqual(mgr.vms[VID]["status"], "running")  # jobs run inline: stop then start, end to end
 
 
 class AfterAFailedStart(Snarkd):
