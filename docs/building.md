@@ -62,6 +62,9 @@ anything: what `snark` writes into a disk image it has not mounted, what ssh nee
 trust a VM, and what `snarkd` accepts and keeps in a VM's `/etc/environment`. `tests/daemon/lifecycle.py`
 checks the states `snarkd` records for a VM: what it takes as startable, and what it notices when
 something else started or stopped a VM. It imports the daemon and starts no VM.
+`tests/lifecycle.sh` runs every action a client can ask an installed server for, against one VM it
+deletes afterwards: create, list, images, start, stop, delete, credentials, console, environment
+while running and while stopped, and the grant actions. It repeats nothing `selftest.sh` pins.
 
 ## Repository layout
 
