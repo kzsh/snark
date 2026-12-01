@@ -9,13 +9,33 @@ FC_VERSION=v1.17.0
 SELFTEST=1; [ "${1:-}" = --no-selftest ] && SELFTEST=0
 say() { echo -e "\n==> $*"; }
 
+say "required commands"
+# A host missing one of these otherwise fails part-way through the ~3 GB image build, so name the apt
+# packages before anything is downloaded. sfdisk is in `fdisk` on Debian and Ubuntu, not util-linux.
+command -v setfacl >/dev/null ||
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q acl >/dev/null || true
+missing=
+for c in sfdisk:fdisk debugfs:e2fsprogs e2fsck:e2fsprogs ip:iproute2 iptables:iptables \
+         ssh-keygen:openssh-client curl:curl jq:jq openssl:openssl python3:python3 \
+         runuser:util-linux setfacl:acl; do
+    cmd=${c%%:*}; pkg=${c#*:}
+    if ! command -v "$cmd" >/dev/null; then
+        echo "  $cmd -> apt install $pkg" >&2
+        case " $missing " in *" $pkg "*) ;; *) missing="$missing $pkg" ;; esac
+    fi
+done
+if [ -n "$missing" ]; then
+    echo "snark install: install the packages above, then re-run:" >&2
+    echo "  sudo apt-get install -y$missing" >&2
+    exit 1
+fi
+
 say "service user"
 id snark >/dev/null 2>&1 || useradd --system --home-dir /var/lib/snark --shell /usr/sbin/nologin snark
 usermod -aG kvm snark
 
 say "files -> /opt/snark"
 install -d -m 0755 /opt/snark/{bin,scripts,service,guest,setup,client,docs}
-command -v setfacl >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q acl >/dev/null
 install -m 0755 "$SRC"/scripts/*.sh /opt/snark/scripts/
 install -m 0644 "$SRC"/scripts/vm-lib.sh /opt/snark/scripts/
 install -m 0755 "$SRC"/service/snarkd.py /opt/snark/service/
@@ -33,7 +53,10 @@ if [ -d "$SRC/client/dist" ]; then
     chmod -R a+rX /opt/snark/client/dist.new
     rm -rf /opt/snark/client/dist && mv /opt/snark/client/dist.new /opt/snark/client/dist
 else
-    echo "NOTE: no prebuilt Rust clients (client/dist); build with client-rs/build-dist.sh. /install.sh will 404 binaries."
+    echo "NOTE: no prebuilt Rust clients in client/dist, so /install.sh and /dl will 404 binaries."
+    echo "      Build them with client-rs/build-dist.sh (docs/building.md) and re-run this installer,"
+    echo "      or have clients install the bash client, which needs no build:"
+    echo "        curl -fsSL https://<server>/snark.sh -o ~/.local/bin/snark && chmod +x ~/.local/bin/snark"
 fi
 if [ -x "$SRC/bin/firecracker" ] && "$SRC/bin/firecracker" --version | grep -q "${FC_VERSION#v}"; then
     install -m 0755 "$SRC/bin/firecracker" /opt/snark/bin/firecracker

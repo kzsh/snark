@@ -11,8 +11,9 @@ Host:
 - systemd 248 or newer, polkit with JavaScript rules (0.106 or newer)
 - iptables (the nftables backend works), iproute2
 - Python 3 (tested with 3.12)
-- e2fsprogs (`debugfs`, `e2fsck`), util-linux (`sfdisk`), openssh-client (`ssh-keygen`), curl, jq,
-  openssl, acl (installed by the installer if missing)
+- e2fsprogs (`debugfs`, `e2fsck`), fdisk (`sfdisk`), openssh-client (`ssh-keygen`), curl, jq,
+  openssl, acl (installed by the installer if missing). `setup/install.sh` checks for these before
+  downloading anything and names the apt package of any that are missing
 - Root access once, for installation
 - Internet access during installation to download Firecracker, the guest kernel and the Debian image
 
@@ -72,8 +73,18 @@ curl --cacert cert.pem -fsSL https://vm.example.com/install.sh | CURL_CA_BUNDLE=
 export SNARK_CACERT=$PWD/cert.pem    # for snark itself (or pass --cacert)
 ```
 
-`snark login` registers the computer as a client under its
-hostname and keeps only the client's own token; see [Client computers and tokens](client-computers.md).
+A server answering `snark for linux-x86_64 is not available on this server` has no `client/dist`:
+those binaries are built, not cloned. Build them with the steps in
+[Building and testing](building.md) and re-run `sudo ./setup/install.sh`, or install the bash client,
+which the server serves with no build at all:
+
+```sh
+curl --cacert cert.pem -fsSL https://vm.example.com/snark.sh -o ~/.local/bin/snark
+chmod +x ~/.local/bin/snark
+```
+
+`snark login` registers the computer as a client under its hostname and keeps only the client's own
+token; see [Client computers and tokens](client-computers.md).
 
 ## First VM
 
