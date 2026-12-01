@@ -65,6 +65,13 @@ if [ -n "$KEY_B64" ]; then
 fi
 
 # --- environment (every boot: `snark update` rewrites the seed while the VM is stopped) ---------
+# pam_env's /etc/environment wiring is no longer guaranteed in Debian images: without these
+# lines nothing ever reads /etc/environment, so wire it here rather than trust the image.
+for f in /etc/pam.d/common-session /etc/pam.d/common-session-noninteractive;
+    do
+    grep -q 'pam_env.so readenv=1 userenv=1' "$f" 2>/dev/null ||
+        printf 'session\trequired\tpam_env.so readenv=1 userenv=1\n' >>"$f"
+done
 if [ -f /etc/snark-env ]; then
     install -m 0644 /etc/snark-env /etc/environment
 fi
