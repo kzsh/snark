@@ -52,12 +52,15 @@ EOF
 chmod 0600 "$RUN_DIR/vm.json"
 
 if [ "$USE_JAILER" = 1 ]; then
-    # Grant exactly what the jailed per-VM uid needs. The jailer chowns the chroot root to that uid,
-    # so also keep an explicit ACL for ourselves to be able to clean up afterwards.
+    # Grant exactly what the jailed per-VM uid needs. The jailer chowns the whole jail directory -
+    # the per-VM dir, the chroot root and everything in it - to that uid at every start, so every
+    # path snarkd must keep afterwards also gets an explicit ACL for ourselves: without the one on
+    # the per-VM directory, snarkd cannot reach vm.json after the first boot and refuses to start
+    # a stopped vm, and writing environment variables to a stopped vm's disk fails too.
     me=$(id -un)
-    setfacl -m "u:$VM_UID:rx,u:$me:rwx" "$RUN_DIR"
+    setfacl -m "u:$VM_UID:rx,u:$me:rwx" "$JAIL_DIR" "$RUN_DIR"
     setfacl -m "u:$VM_UID:rwx" "$RUN_DIR/run"
-    setfacl -m "u:$VM_UID:rw" "$RUN_DIR/rootfs.ext4"
+    setfacl -m "u:$VM_UID:rw,u:$me:rw" "$RUN_DIR/rootfs.ext4"
     setfacl -m "u:$VM_UID:r" "$RUN_DIR/vm.json"
 fi
 
